@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "engine": "_engine_2d_src.txt",
+  "modules": [
+    {
+      "id": "CONFIG_K",
+      "layer": "config",
+      "file": "src/config/k.js",
+      "anchor": "原 const K = { ... } 位置（v39.61 L349–586）"
+    },
+    {
+      "id": "RULES_INCOME",
+      "layer": "rules",
+      "file": "src/rules/income.js",
+      "anchor": "原 function incomeOf(c) 位置（v39.61 L1290–1305）"
+    },
+    {
+      "id": "RULES_PUB_DELTA",
+      "layer": "rules",
+      "file": "src/rules/pub_delta.js",
+      "anchor": "原 function pubDeltaOf(c) 位置（v39.61 L2660–2669）"
+    },
+    {
+      "id": "RULES_ORDER_REGISTRY",
+      "layer": "rules",
+      "file": "src/rules/order_registry.js",
+      "anchor": "原 function runOrder(o) 位置（紧随 executeOrders 之后、const clamp 之前；原含 17 个顶层 if 实现 19 type）"
+    },
+    {
+      "id": "MOD_HSSG_MOD",
+      "layer": "mod",
+      "file": "src/mod/hssg_mod.js",
+      "anchor": "批5C window.HSSG_MOD 与 K_DEFAULT"
+    },
+    {
+      "id": "DATA_TERRAIN_SOURCE",
+      "layer": "data",
+      "file": "src/data/terrain_data_source.js",
+      "anchor": "柔化地形只读数据适配接口（决策04/06）"
+    },
+    {
+      "id": "RENDER_TERRAIN_SOFTEN",
+      "layer": "render",
+      "file": "src/render/terrain_soften.js",
+      "anchor": "柔化超细尖峰 WebGL 山体视图（决策04/06）"
+    }
+  ]
+}
