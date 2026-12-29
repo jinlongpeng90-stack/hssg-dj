@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>益州 · 地理舆图</title>
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Serif+SC:wght@400;600;700;900&family=Noto+Sans+SC:wght@300;400;500;700&display=swap">
+<style>
+  :root{
+    --bg:#14100c; --panel:#1b1610; --panel2:#221b13; --line:#3a2f21; --line2:#4a3b28;
+    --gold:#c8a25c; --gold2:#e3c78a; --ink:#e8dcc4; --ink2:#a99a80; --ink3:#776a55;
+    --red:#b0483a; --water:#4a7fa8;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{background:var(--bg);color:var(--ink);font-size:14px;line-height:1.6;
+    font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;}
+  header{position:sticky;top:0;z-index:20;background:linear-gradient(180deg,#1d1710,#171208);
+    border-bottom:1px solid var(--line);padding:8px 16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .brand{font-family:"Noto Serif SC",serif;font-size:17px;font-weight:700;color:var(--gold2);letter-spacing:3px}
+  .brand small{font-size:11px;letter-spacing:1px;color:var(--ink3);margin-left:6px}
+  .tgl{margin-left:auto;display:flex;gap:5px;flex-wrap:wrap}
+  .tgl button{background:var(--panel2);border:1px solid var(--line2);color:var(--ink2);
+    font-size:11.5px;padding:3px 9px;border-radius:2px;cursor:pointer;font-family:inherit}
+  .tgl button.on{border-color:var(--gold);color:var(--gold2);background:#2e2416}
+  main{display:grid;grid-template-columns:1fr 320px;gap:12px;padding:12px 16px 18px;align-items:start;
+    max-width:1600px;margin:0 auto}
+  .mapwrap{position:relative;background:radial-gradient(120% 90% at 45% 40%,#1d1810 0%,#14100b 70%);
+    border:1px solid var(--line);border-radius:3px;overflow:hidden}
+  svg.map{display:block;width:100%;height:auto}
+  .jp{cursor:pointer;transition:fill-opacity .15s}
+  .jp:hover{fill-opacity:.5}
+  .city{cursor:pointer}
+  .city:hover circle{stroke:#fff;stroke-width:2}
+  aside{position:sticky;top:60px;background:var(--panel);border:1px solid var(--line);border-radius:3px;
+    padding:12px;max-height:calc(100vh - 78px);overflow:auto}
+  .sec{font-family:"Noto Serif SC",serif;font-size:12.5px;color:var(--gold);letter-spacing:3px;
+    padding-bottom:5px;border-bottom:1px solid var(--line);margin:12px 0 9px}
+  .sec:first-child{margin-top:0}
+  .big{font-family:"Noto Serif SC",serif;font-size:19px;color:var(--gold2);letter-spacing:2px}
+  .sub{font-size:11.5px;color:var(--ink3);margin-bottom:10px}
+  .kv{display:grid;grid-template-columns:1fr 1fr;gap:6px 8px;margin-bottom:6px}
+  .kv div{background:var(--panel2);border:1px solid var(--line);border-radius:2px;padding:5px 7px}
+  .kv span{display:block;font-size:10px;color:var(--ink3)}
+  .kv b{font-family:"Noto Serif SC",serif;font-size:13.5px;font-weight:500;color:var(--ink)}
+  .legend div{display:flex;align-items:center;gap:7px;font-size:11.5px;padding:3px 0;color:var(--ink2)}
+  .legend i{width:10px;height:10px;border-radius:2px;flex:none}
+  .legend .n{margin-left:auto;color:var(--ink3);font-size:10.5px}
+  .chip{display:inline-block;font-size:11px;color:var(--ink2);border:1px solid var(--line2);
+    padding:2px 7px;margin:0 4px 4px 0;border-radius:2px;cursor:pointer}
+  .chip:hover{border-color:var(--gold);color:var(--gold2)}
+  .note{font-size:11px;color:var(--ink3);line-height:1.75;margin-top:10px}
+  .empty{font-size:12px;color:var(--ink3);line-height:1.8}
+  .mv{display:flex;gap:4px;align-items:center;margin:4px 0 2px}
+  .mv button{width:26px;height:24px;background:var(--panel2);border:1px solid var(--line2);color:var(--ink2);
+    border-radius:2px;cursor:pointer;font-family:inherit;font-size:12px}
+  .mv button:hover{border-color:var(--gold);color:var(--gold2)}
+  .mv .hint{font-size:10px;color:var(--ink3);margin-left:4px}
+  .btn{background:var(--panel2);border:1px solid var(--line2);color:var(--ink2);font-size:11.5px;
+    padding:4px 10px;border-radius:2px;cursor:pointer;font-family:inherit;margin-top:6px}
+  .btn:hover{border-color:var(--gold);color:var(--gold2)}
+  @media(max-width:900px){ main{grid-template-columns:1fr} aside{position:static;max-height:none} }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">益州 · 地理舆图<small>底图 / 郡界 / 城邑 三层分离</small></div>
+  <div class="tgl">
+    <button id="t0" class="on">底图</button>
+    <button id="t1" class="on">郡界</button>
+    <button id="t2" class="on">城邑</button>
+    <button id="t6" >县名</button>
+    <button id="t3" class="on">山川</button>
+    <button id="t4" class="on">郡名</button>
+    <button id="t5" class="on">相邻</button>
+    <button id="t8" >六角格</button>
+  </div>
+</header>
+
+<main>
+  <div class="mapwrap"><svg class="map" id="map" viewBox="0 0 700 660"></svg></div>
+  <aside><div id="panel"></div></aside>
+</main>
+
+<script>
+/* =======================================================================
+   三层数据，互不引用。换地图不动城，挪城不动图。
+   ── ① BASE_MAP   纯山水：轮廓、河流、山脉、湖泊。不含任何城、任何界。
+   ── ② TERRITORY  郡界与归属。只存多边形与势力代号，不含城名不含坐标点。
+   ── ③ TOWNS      城邑。只存 名/经纬/所属郡代号/等级。想挪就改一行数。
+   城与界都靠「郡代号」关联，换底图、换郡界，城的相对位置照旧成立。
+   ======================================================================= */
+
+/* ---------- ① 底图（纯地理） ---------- */
+const BASE_MAP = {
+  version: "base-yi-1.0",
+  name: "益州·山川底图",
+  bounds: { lon0: 97.2, lat0: 34.35, kx: 45.5, ky: 52, pad: 22, w: 660, h: 660 },
+  outline: [ /* 益州外廓：秦岭—巫山—云贵—横断 */
+    [105.3,33.55],[106.3,33.95],[107.3,34.05],[108.3,33.85],[109.5,33.15],
+    [110.4,32.95],[111.15,32.65],[111.25,31.95],[110.6,32.0],[109.45,32.35],
+    [109.55,31.05],[108.95,30.25],[108.75,29.35],[108.9,27.5],[108.4,26.4],
+    [107.6,25.2],[107.3,24.2],[106.0,23.9],[104.6,23.6],[103.2,23.5],
+    [102.0,23.9],[100.9,23.5],[98.6,24.1],[97.9,25.2],[99.3,26.3],[100.0,27.4],
+    [100.7,27.0],[100.9,28.2],[101.6,29.0],[102.2,29.4],[102.2,30.1],[102.4,31.2],
+    [102.6,32.2],[102.9,33.0],[103.5,33.1],[103.9,33.6]
+  ],
+  rivers: [
+    {n:"长江", w:2.4, pts:[[104.62,28.77],[105.44,28.87],[105.9,29.1],[106.55,29.56],[107.4,29.72],[108.0,30.4],[108.42,30.8],[109.5,31.02]]},
+    {n:"金沙江", w:2.0, pts:[[99.9,26.9],[100.4,26.6],[101.7,26.55],[102.4,26.3],[103.2,26.8],[103.9,28.1],[104.4,28.6],[104.62,28.77]]},
+    {n:"岷江", w:1.7, pts:[[103.6,32.6],[103.4,31.5],[103.6,31.0],[104.07,30.67],[103.85,30.05],[103.76,29.55],[104.2,29.0],[104.62,28.77]]},
+    {n:"大渡河", w:1.2, pts:[[102.2,31.6],[103.0,30.3],[103.4,29.6],[103.76,29.45]]},
+    {n:"嘉陵江", w:1.7, pts:[[106.15,33.3],[105.8,32.4],[105.97,31.58],[106.1,30.8],[106.27,30.0],[106.55,29.56]]},
+    {n:"涪江", w:1.2, pts:[[104.5,32.4],[104.7,31.47],[105.2,30.9],[105.6,30.5],[106.27,30.0]]},
+    {n:"渠江", w:1.1, pts:[[106.75,31.85],[107.2,31.3],[107.5,30.6],[106.9,30.1],[106.27,30.0]]},
+    {n:"乌江", w:1.2, pts:[[106.6,26.7],[107.6,27.2],[108.2,27.9],[108.2,29.0],[107.9,29.5],[107.4,29.72]]},
+    {n:"雅砻江", w:1.2, pts:[[100.6,30.2],[101.3,28.6],[101.8,27.2],[101.7,26.55]]},
+    {n:"安宁河", w:0.9, pts:[[102.26,27.89],[102.0,27.0],[101.9,26.6]]},
+    {n:"澜沧江", w:1.1, pts:[[98.8,25.1],[99.1,25.7],[99.4,26.4],[99.9,27.2]]},
+    {n:"怒江", w:1.1, pts:[[98.6,24.4],[98.9,25.4],[99.2,26.3]]}
+  ],
+  mountains: [
+    {n:"秦岭", lon:107.1, lat:33.95},{n:"大巴山", lon:107.6, lat:32.15},
+    {n:"米仓山", lon:106.7, lat:32.5},{n:"龙门山", lon:103.95, lat:31.75},
+    {n:"邛崃山", lon:102.85, lat:31.0},{n:"大凉山", lon:102.85, lat:28.45},
+    {n:"横断山", lon:99.6, lat:27.6},{n:"云贵高原", lon:104.6, lat:25.7},
+    {n:"巫山", lon:109.75, lat:31.0}
+  ],
+  lakes: [
+    {n:"滇池", lon:102.68, lat:24.86, r:9},
+    {n:"邛海", lon:102.29, lat:27.83, r:5},
+    {n:"泸沽湖", lon:100.78, lat:27.70, r:4}
+  ]
+};
+
+/* ---------- ② 郡界与归属（可整体替换的政区层） ---------- */
+const TERRITORY = {
+  version: "terr-yi-1.0",
+  factions: {
+    ci:   {name:"益州刺史部", color:"#9a5a92"},
+    shu:  {name:"蜀郡太守府", color:"#5b7fbf"},
+    qian: {name:"犍为太守府", color:"#b98a3c"},
+    ba:   {name:"巴郡太守府", color:"#5f9b74"},
+    yue:  {name:"越嶲太守府", color:"#b0614a"},
+    zang: {name:"牂牁太守府", color:"#7d8b98"},
+    yijun:{name:"益州郡府",   color:"#a8703e"},
+    yong: {name:"永昌太守府", color:"#6f8a6a"}
+  },
+  /* 每郡只存 id / 名 / 人口 / 县数 / 现属。连多边形都不存了：
+     疆域由本郡各城的位置推导（见 drawTerr 的 Voronoi 分界），
+     所以挪城、增城、删城，界自己跟着变，不用回头改这一块。
+     将来要手绘疆域，加一个 poly 字段即可覆盖推导结果。 */
+  jun: [
+    {id:"hanzhong",   name:"汉中",     pop:267402,  n:9,  fac:"ci"},
+    {id:"guanghanshu",name:"广汉属国", pop:205652,  n:3,  fac:"ci"},
+    {id:"guanghan",   name:"广汉",     pop:509438,  n:11, fac:"ci"},
+    {id:"bajun",      name:"巴郡",     pop:1086049, n:14, fac:"ba"},
+    {id:"shujun",     name:"蜀郡",     pop:1350476, n:11, fac:"shu"},
+    {id:"shushuguo",  name:"蜀郡属国", pop:475629,  n:4,  fac:"shu"},
+    {id:"qianwei",    name:"犍为",     pop:411378,  n:9,  fac:"qian"},
+    {id:"qianweishu", name:"犍为属国", pop:37187,   n:2,  fac:"qian"},
+    {id:"yuexi",      name:"越嶲",     pop:623418,  n:14, fac:"yue"},
+    {id:"zangke",     name:"牂牁",     pop:267253,  n:16, fac:"zang"},
+    {id:"yizhou",     name:"益州郡",   pop:110802,  n:17, fac:"yijun"},
+    {id:"yongchang",  name:"永昌",     pop:1897344, n:8,  fac:"yong"}
+  ],
+  adj: [
+    ["hanzhong","guanghan"],["hanzhong","bajun"],
+    ["guanghan","bajun"],["guanghan","shujun"],["guanghan","qianwei"],["guanghan","guanghanshu"],
+    ["guanghanshu","shujun"],["guanghanshu","shushuguo"],
+    ["bajun","qianwei"],["bajun","zangke"],
+    ["shujun","qianwei"],["shujun","shushuguo"],
+    ["shushuguo","yuexi"],
+    ["qianwei","qianweishu"],["qianwei","yuexi"],["qianwei","zangke"],
+    ["qianweishu","yuexi"],
+    ["yuexi","zangke"],["yuexi","yizhou"],
+    ["zangke","yizhou"],
+    ["yizhou","yongchang"]
+  ]
+};
+
+/* ---------- ③ 城邑（可单独替换的城层） ----------
+   rank: 1 郡治  2 县道  3 关隘（预留）
+   挪城只改 lon / lat，底图与郡界一概不动。 */
+const TOWNS = {
+  version: "towns-yi-1.0",
+  list: [
+    /* 汉中 9 县 */
+    {n:"南郑", jun:"hanzhong", lon:107.03, lat:33.07, rank:1, g:"A", f:"由原南郑、成固、沔阳、褒中组成"},
+    /* 广汉属国 3 县 */
+    {n:"阴平道", jun:"guanghanshu", lon:104.68, lat:32.94, rank:1, g:"C", f:"由原阴平道、甸氐道组成"},
+    /* 广汉 11 县 */
+    {n:"雒县", jun:"guanghan", lon:104.28, lat:30.98, rank:1, zhou:1, g:"B", f:"由原雒县、什邡、新都、绵竹、涪县组成"},
+    {n:"梓潼", jun:"guanghan", lon:105.16, lat:31.64, rank:2},
+    {n:"葭萌", jun:"guanghan", lon:105.60, lat:32.32, rank:2, f:"由原葭萌、白水组成"},
+    {n:"广汉", jun:"guanghan", lon:105.39, lat:30.87, rank:2, f:"由原广汉、郪县组成"},
+    {n:"德阳", jun:"guanghan", lon:105.57, lat:30.53, rank:2},
+    /* 巴郡 14 县 */
+    {n:"江州", jun:"bajun", lon:106.55, lat:29.56, rank:1, g:"A", f:"由原江州、枳县组成"},
+    /* 蜀郡 11 县 */
+    {n:"成都", jun:"shujun", lon:104.07, lat:30.67, rank:1, g:"A", f:"由原成都、广都、郫县、江原、繁县组成"},
+    {n:"临邛", jun:"shujun", lon:103.46, lat:30.41, rank:2},
+    {n:"湔氐道", jun:"shujun", lon:103.60, lat:32.65, rank:2},
+    {n:"汶江道", jun:"shujun", lon:103.85, lat:31.68, rank:2, f:"由原汶江道、蚕陵组成"},
+    {n:"绵虒", jun:"shujun", lon:103.58, lat:31.48, rank:2, f:"由原绵虒、广柔组成"},
+    /* 蜀郡属国 4 县 */
+    {n:"汉嘉", jun:"shushuguo", lon:102.90, lat:30.15, rank:1, g:"C", f:"由原汉嘉、徙县、严道组成"},
+    /* 犍为 9 县 */
+    {n:"武阳", jun:"qianwei", lon:103.87, lat:30.19, rank:1, g:"B", f:"由原武阳、南安组成"},
+    {n:"资中", jun:"qianwei", lon:104.63, lat:30.12, rank:2, f:"由原资中、牛鞞组成"},
+    {n:"僰道", jun:"qianwei", lon:104.63, lat:28.77, rank:2, f:"由原僰道、南广组成"},
+    {n:"江阳", jun:"qianwei", lon:105.44, lat:28.87, rank:2, f:"由原江阳、符节组成"},
+    {n:"汉安", jun:"qianwei", lon:105.06, lat:29.58, rank:2},
+    /* 犍为属国 2 县 */
+    {n:"朱提", jun:"qianweishu", lon:103.70, lat:27.34, rank:1, g:"A"},
+    /* 越嶲 14 县 */
+    {n:"邛都", jun:"yuexi", lon:102.26, lat:27.89, rank:1, g:"A", f:"由原邛都、台登、苏示组成"},
+    /* 牂牁 16 县 */
+    {n:"且兰", jun:"zangke", lon:107.50, lat:26.70, rank:1, g:"A", f:"由原且兰、都梦组成"},
+    /* 益州郡 17 县 */
+    {n:"滇池", jun:"yizhou", lon:102.70, lat:24.70, rank:1, g:"A", f:"由原滇池、建伶、昆泽、连然、俞元、谷昌组成"},
+    /* 永昌 8 县 */
+    {n:"不韦", jun:"yongchang", lon:99.17, lat:25.11, rank:1, g:"A", f:"由原不韦、哀牢、闽濮、博南、巂唐组成"},
+
+    /* ── 以下 78 县为 2026-12-18 补铺 ──
+       g:"A" 治所及方位有定说；"B" 常见考订，误差十余公里；"C" 诸说不一，只保证落在本郡境内。
+       挪城、改名只改这里，底图与郡界不受影响。 */
+    /* 汉中（余 8 县） */
+    {n:"西城", jun:"hanzhong", lon:109.03, lat:32.69, rank:2, g:"B", f:"由原西城、安阳组成"},
+    {n:"上庸", jun:"hanzhong", lon:110.23, lat:32.22, rank:2, g:"B", f:"由原上庸、锡县组成"},
+    {n:"房陵", jun:"hanzhong", lon:110.73, lat:32.05, rank:2, g:"B"},
+    /* 广汉属国（余 2 县） */
+    {n:"刚氐道", jun:"guanghanshu", lon:104.60, lat:32.35, rank:2, g:"C"},
+    /* 巴郡（余 13 县） */
+    {n:"垫江", jun:"bajun", lon:107.33, lat:30.33, rank:2, g:"B"},
+    {n:"阆中", jun:"bajun", lon:105.97, lat:31.58, rank:2, g:"B", f:"由原阆中、充国组成"},
+    {n:"安汉", jun:"bajun", lon:106.08, lat:30.83, rank:2, g:"B"},
+    {n:"宕渠", jun:"bajun", lon:106.94, lat:31.03, rank:2, g:"B", f:"由原宕渠、汉昌、宣汉组成"},
+    {n:"朐忍", jun:"bajun", lon:108.70, lat:30.93, rank:2, g:"B"},
+    {n:"鱼复", jun:"bajun", lon:109.46, lat:31.02, rank:2, g:"B"},
+    {n:"临江", jun:"bajun", lon:108.03, lat:30.42, rank:2, g:"B"},
+    {n:"涪陵", jun:"bajun", lon:108.16, lat:29.29, rank:2, g:"C", f:"由原涪陵、平都组成"},
+    /* 蜀郡属国（余 3 县） */
+    {n:"旄牛", jun:"shushuguo", lon:102.65, lat:29.35, rank:2, g:"B"},
+    /* 犍为属国（余 1 县） */
+    {n:"汉阳", jun:"qianweishu", lon:104.29, lat:26.87, rank:2, g:"B"},
+    /* 越嶲（余 13 县） */
+    {n:"姑复", jun:"yuexi", lon:100.85, lat:27.55, rank:2, g:"C", f:"由原姑复、遂久、定莋组成"},
+    {n:"青蛉", jun:"yuexi", lon:101.55, lat:25.95, rank:2, g:"B"},
+    {n:"会无", jun:"yuexi", lon:102.25, lat:26.65, rank:2, g:"B"},
+    {n:"阑县", jun:"yuexi", lon:102.30, lat:28.60, rank:2, g:"C"},
+    {n:"卑水", jun:"yuexi", lon:103.05, lat:27.60, rank:2, g:"B"},
+    {n:"潜街", jun:"yuexi", lon:102.90, lat:28.45, rank:2, g:"C", f:"由原潜街、三缝组成"},
+    {n:"阐县", jun:"yuexi", lon:102.20, lat:29.25, rank:2, g:"C", f:"由原阐县、大莋组成"},
+    /* 牂牁（余 15 县） */
+    {n:"鄨县", jun:"zangke", lon:106.90, lat:27.70, rank:2, g:"B"},
+    {n:"平夷", jun:"zangke", lon:105.80, lat:27.30, rank:2, g:"B"},
+    {n:"夜郎", jun:"zangke", lon:105.00, lat:25.60, rank:2, g:"C", f:"由原夜郎、谈指组成"},
+    {n:"毋敛", jun:"zangke", lon:107.55, lat:25.60, rank:2, g:"C"},
+    {n:"毋单", jun:"zangke", lon:104.90, lat:24.50, rank:2, g:"C", f:"由原毋单、漏江组成"},
+    {n:"同并", jun:"zangke", lon:105.00, lat:24.90, rank:2, g:"C", f:"由原同并、谈稿组成"},
+    {n:"宛温", jun:"zangke", lon:105.40, lat:24.60, rank:2, g:"C", f:"由原宛温、镡封组成"},
+    {n:"句町", jun:"zangke", lon:105.90, lat:24.30, rank:2, g:"B"},
+    {n:"进桑", jun:"zangke", lon:106.30, lat:24.45, rank:2, g:"C", f:"由原进桑、西随组成"},
+    /* 益州郡（余 16 县） */
+    {n:"双柏", jun:"yizhou", lon:101.75, lat:24.50, rank:2, g:"B"},
+    {n:"同劳", jun:"yizhou", lon:103.65, lat:25.03, rank:2, g:"B"},
+    {n:"味县", jun:"yizhou", lon:103.79, lat:25.49, rank:2, g:"B", f:"由原味县、铜濑组成"},
+    {n:"梇栋", jun:"yizhou", lon:102.70, lat:25.42, rank:2, g:"C", f:"由原梇栋、秦臧组成"},
+    {n:"律高", jun:"yizhou", lon:103.20, lat:24.10, rank:2, g:"C", f:"由原律高、胜休组成"},
+    {n:"贲古", jun:"yizhou", lon:103.45, lat:24.02, rank:2, g:"C", f:"由原贲古、邪龙组成"},
+    {n:"毋棳", jun:"yizhou", lon:104.10, lat:24.20, rank:2, g:"C"},
+    /* 永昌（余 7 县） */
+    {n:"比苏", jun:"yongchang", lon:99.50, lat:26.10, rank:2, g:"C"},
+    {n:"楪榆", jun:"yongchang", lon:100.20, lat:25.72, rank:2, g:"B"},
+    {n:"云南", jun:"yongchang", lon:100.70, lat:25.50, rank:2, g:"B"},
+  ]
+};
+
+/* =======================================================================
+   以下为渲染层：只读取上面三份数据，不往数据里回写任何东西
+   ======================================================================= */
+const SVGNS = "http://www.w3.org/2000/svg";
+const B = BASE_MAP.bounds;
+function px(lon, lat){ return [ (lon - B.lon0) * B.kx + B.pad, (B.lat0 - lat) * B.ky + B.pad ]; }
+function pp(p){ return px(p[0], p[1]).join(","); }
+
+/* 两城直线距离，单位汉里（1 汉里 ≈ 415.8 米）；经度按中间纬度校正 */
+function liOf(a, b){
+  const k = Math.cos((a.lat + b.lat) / 2 * Math.PI / 180);
+  const dx = (a.lon - b.lon) * k * 111.32;
+  const dy = (a.lat - b.lat) * 111.32;
+  return Math.hypot(dx, dy) / 0.4158;
+}
+
+const svg = document.getElementById("map");
+const L = {};
+["base","terr","hex","adj","town","label"].forEach(id => {
+  const g = document.createElementNS(SVGNS, "g");
+  g.setAttribute("id", "layer-" + id);
+  svg.appendChild(g);
+  L[id] = g;
+});
+const el = (tag, attrs) => {
+  const e = document.createElementNS(SVGNS, tag);
+  for(const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+};
+
+let selJun = null, selTown = null;
+const show = { base:true, terr:true, town:true, water:true, label:true, adj:true, townName:false, hex:false };
+
+const FAC = TERRITORY.factions;
+const JU = Object.fromEntries(TERRITORY.jun.map(j => [j.id, j]));
+
+function centroid(pts){
+  let sx = 0, sy = 0;
+  pts.forEach(p => { sx += p[0]; sy += p[1]; });
+  return [sx/pts.length, sy/pts.length];
+}
+
+function drawBase(){
+  L.base.innerHTML = "";
+  /* 陆地 */
+  L.base.appendChild(el("polygon", {
+    points: BASE_MAP.outline.map(pp).join(" "),
+    fill: "#221c14", stroke: "#5c4a30", "stroke-width": 1.4, "stroke-opacity": .8
+  }));
+  if(!show.water) return;
+  /* 湖 */
+  BASE_MAP.lakes.forEach(l => {
+    const [x,y] = px(l.lon, l.lat);
+    L.base.appendChild(el("ellipse", { cx:x, cy:y, rx:l.r, ry:l.r*0.68,
+      fill:"#2e5878", stroke:"#4a7fa8", "stroke-opacity":.5 }));
+    const t = el("text", { x:x+l.r+3, y:y+3, fill:"#5e86a6", "font-size":8.5 });
+    t.textContent = l.n; L.base.appendChild(t);
+  });
+  /* 河 */
+  BASE_MAP.rivers.forEach(r => {
+    L.base.appendChild(el("path", {
+      d: "M" + r.pts.map(p => px(p[0],p[1]).join(" ")).join(" L "),
+      fill:"none", stroke:"#3f7196", "stroke-width":r.w,
+      "stroke-linecap":"round", "stroke-opacity":.85
+    }));
+  });
+  /* 山 */
+  BASE_MAP.mountains.forEach(m => {
+    const [x,y] = px(m.lon, m.lat);
+    const t = el("text", { x, y, "text-anchor":"middle", fill:"#6d6047",
+      "font-size":9, "letter-spacing":2, "pointer-events":"none" });
+    t.textContent = m.n; L.base.appendChild(t);
+  });
+}
+
+/* 疆域由城推导：每座城取「离自己最近的这片地」，同郡的格子连成一片。
+   增城删城挪城，界自动跟着走，不必再改任何多边形。 */
+function halfPlane(pts, ax, ay, bx, by){
+  const mx = (ax+bx)/2, my = (ay+by)/2, nx = bx-ax, ny = by-ay;
+  const f = p => (p[0]-mx)*nx + (p[1]-my)*ny;
+  const out = [];
+  for(let i=0;i<pts.length;i++){
+    const cur = pts[i], nxt = pts[(i+1)%pts.length];
+    const fc = f(cur), fn = f(nxt);
+    if(fc <= 0) out.push(cur);
+    if((fc < 0 && fn > 0) || (fc > 0 && fn < 0)){
+      const t = fc/(fc-fn);
+      out.push([cur[0]+(nxt[0]-cur[0])*t, cur[1]+(nxt[1]-cur[1])*t]);
+    }
+  }
+  return out;
+}
+const TOWNPTS = () => TOWNS.list.map(t => [t.lon, t.lat]);
+function cellsOf(list){
+  const pts = list.map(t => [t.lon, t.lat]);
+  const box = [[96.5,23],[112,23],[112,35],[96.5,35]];
+  const out = [];
+  for(let i=0;i<list.length;i++){
+    let poly = box;
+    for(let j=0;j<pts.length && poly.length;j++){
+      if(j === i) continue;
+      poly = halfPlane(poly, pts[i][0], pts[i][1], pts[j][0], pts[j][1]);
+    }
+    if(poly.length >= 3) out.push({ t: list[i], poly });
+  }
+  return out;
+}
+
+function junCenter(id){
+  const ts = TOWNS.list.filter(t => t.jun === id);
+  if(!ts.length) return null;
+  const c = ts[0];
+  let sx = 0, sy = 0;
+  ts.forEach(t => { sx += t.lon; sy += t.lat; });
+  return [sx/ts.length, sy/ts.length];
+}
+
+/* ---------- 六角格（行军格，独立图层，与底图/郡界/城邑都不互绑） ----------
+   一格对边 30 公里 ≈ 72 汉里；投影已按 cos(纬度) 校正，横竖同尺度。
+   汉军常行 30 里/日 → 一旬(10日) 300 里 ≈ 4 格；急行 45 里/日 ≈ 6 格。 */
+const HEX = { R: 8.1, km: 30, li: 72, liPerDay: { slow:20, normal:30, fast:45 } };
+HEX.h = Math.sqrt(3) * HEX.R;
+HEX.W = 3 * HEX.R;
+
+function ensureDefs(){
+  let d = svg.querySelector("defs");
+  if(!d){ d = el("defs", {}); svg.insertBefore(d, svg.firstChild); }
+  return d;
+}
+function ensureClip(){
+  const defs = ensureDefs();
+  if(!document.getElementById("clipYi")){
+    const cp = el("clipPath", { id:"clipYi" });
+    cp.appendChild(el("polygon", { points: BASE_MAP.outline.map(pp).join(" ") }));
+    defs.appendChild(cp);
+  }
+  return "url(#clipYi)";
+}
+function hexOutline(cx, cy, R){
+  const pts = [];
+  for(let k=0;k<6;k++){
+    const a = Math.PI/180*60*k;
+    pts.push([cx + R*Math.cos(a), cy + R*Math.sin(a)]);
+  }
+  return "M" + pts.map(p => p[0].toFixed(2)+","+p[1].toFixed(2)).join("L") + "Z";
+}
+function drawHex(){
+  L.hex.innerHTML = "";
+  if(!show.hex) return;
+  const R = HEX.R, h = HEX.h, W = HEX.W;
+  const defs = ensureDefs();
+  if(!document.getElementById("hexPat")){
+    let d = "";
+    for(let i=0;i<3;i++) for(let j=-1;j<=1;j++){
+      d += hexOutline(1.5*R*i, h*j + (i%2 ? h/2 : 0), R);
+    }
+    const pat = el("pattern", { id:"hexPat", patternUnits:"userSpaceOnUse", width:W, height:h });
+    pat.appendChild(el("path", { d, fill:"none", stroke:"#c9a86b", "stroke-opacity":.26, "stroke-width":.7 }));
+    defs.appendChild(pat);
+  }
+  const g = el("g", { "clip-path": ensureClip(), "pointer-events":"none" });
+  g.appendChild(el("rect", { x:0, y:0, width:700, height:660, fill:"url(#hexPat)" }));
+  L.hex.appendChild(g);
+  const tip = el("text", { x:14, y:648, "font-size":10.5, fill:"#a9935f",
+    "letter-spacing":.6, "pointer-events":"none" });
+  tip.textContent = "六角格：一格 30 公里 ≈ 72 汉里 ｜ 常行 30 里/日 → 一旬 4 格";
+  L.hex.appendChild(tip);
+}
+
+function drawTerr(){
+  L.terr.innerHTML = ""; L.adj.innerHTML = ""; L.label.innerHTML = "";
+  if(!show.terr) return;
+
+  /* 外廓裁切：界只在益州之内 */
+  const clipId = ensureClip();
+
+  const cells = cellsOf(TOWNS.list);
+  const g = el("g", { "clip-path": clipId });
+  cells.forEach(({t, poly}) => {
+    const j = JU[t.jun]; if(!j) return;
+    const sel = selJun === j.id;
+    const p = el("polygon", {
+      points: poly.map(pp).join(" "),
+      fill: FAC[j.fac].color,
+      "fill-opacity": sel ? .52 : .24,
+      stroke: FAC[j.fac].color, "stroke-opacity": sel ? .95 : .35,
+      "stroke-width": sel ? 1.6 : .8, class:"jp"
+    });
+    p.onclick = () => { selJun = j.id; selTown = null; drawAll(); };
+    g.appendChild(p);
+  });
+  L.terr.appendChild(g);
+
+  if(show.label){
+    TERRITORY.jun.forEach(j => {
+      const c = junCenter(j.id); if(!c) return;
+      const [cx,cy] = px(c[0], c[1]);
+      const t = el("text", { x:cx, y:cy-6, "text-anchor":"middle", fill:"#e8dcc4",
+        "font-size":12.5, "font-family":"Noto Serif SC,serif", "font-weight":600,
+        "letter-spacing":2, "pointer-events":"none", "stroke":"#14100c", "stroke-width":3,
+        "paint-order":"stroke" });
+      t.textContent = j.name;
+      L.label.appendChild(t);
+    });
+  }
+
+  if(!show.adj) return;
+  TERRITORY.adj.forEach(([a,b]) => {
+    const ca = junCenter(a), cb = junCenter(b);
+    if(!ca || !cb) return;
+    const p1 = px(ca[0],ca[1]), p2 = px(cb[0],cb[1]);
+    L.adj.appendChild(el("line", { x1:p1[0], y1:p1[1], x2:p2[0], y2:p2[1],
+      stroke:"#c8a25c", "stroke-opacity":.2, "stroke-dasharray":"3 4", "stroke-width":1 }));
+  });
+}
+
+function drawTown(){
+  L.town.innerHTML = "";
+  if(!show.town) return;
+  TOWNS.list.forEach(t => {
+    const j = JU[t.jun];
+    if(!j) return;
+    const [x,y] = px(t.lon, t.lat);
+    const g = el("g", { class:"city" });
+    const r = t.rank === 1 ? 4.2 : 2.8;
+    const c = el("circle", {
+      cx:x, cy:y, r: selTown === t.n ? r + 1.5 : r,
+      fill: selTown === t.n ? "#ffffff" : (t.g === "C" ? "#9c8f78" : "#f4e7cd"),
+      stroke: "#241c14", "stroke-width": 1
+    });
+    const ti = el("title", {});
+    ti.textContent = `${t.n}　${JU[t.jun].name}　${t.rank===1?"郡治":"属县"}${t.g?`（考订 ${t.g}）`:""}`;
+    g.appendChild(ti);
+    g.appendChild(c);
+    if(show.townName || t.rank === 1){
+      const tx = el("text", { x:x+6, y:y+3.2, "fill": t.rank===1 ? "#e0d0b0" : "#8f8470",
+        "font-size": t.rank===1 ? 10 : 8.2, "pointer-events":"none" });
+      tx.textContent = t.n;
+      g.appendChild(tx);
+    }
+    g.onclick = e => { e.stopPropagation(); selTown = t.n; selJun = t.jun; drawAll(); };
+    L.town.appendChild(g);
+  });
+}
+
+function drawAll(){ drawBase(); drawTerr(); drawHex(); drawTown(); renderPanel(); }
+
+/* ---------- 面板 ---------- */
+const fmt = n => Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+
+function renderPanel(){
+  const p = document.getElementById("panel");
+  const totalPop = TERRITORY.jun.reduce((a,j) => a + j.pop, 0);
+
+  if(selTown){
+    const t = TOWNS.list.find(x => x.n === selTown);
+    if(t){
+      const j = JU[t.jun];
+      const sibs = TOWNS.list.filter(x => x.jun === t.jun && x.n !== t.n);
+      const near = TOWNS.list.filter(x => x.n !== t.n)
+        .map(x => ({ x, li: liOf(t, x) })).sort((a,b) => a.li - b.li).slice(0, 4);
+      p.innerHTML = `
+        <div class="sec">城邑</div>
+        <div class="big">${t.n}</div>
+        <div class="sub">${j.name} · ${t.rank===1?"郡治":"属县"}</div>
+        <div class="kv">
+          <div><span>所属势力</span><b style="color:${FAC[j.fac].color}">${FAC[j.fac].name}</b></div>
+          <div><span>同郡县数</span><b>${j.n}</b></div>
+          <div><span>考订</span><b>${t.g || "A"} 级</b></div>
+          <div><span>序</span><b>第 ${TOWNS.list.filter(x=>x.jun===j.id).findIndex(x=>x.n===t.n)+1} / ${j.n} 县</b></div>
+        </div>
+        <div class="sec">道里（直线，非驿道）</div>
+        <div class="legend">
+          ${near.map(o => `<div><i style="background:#c8a25c"></i>${o.x.n}<span class="n">${o.li.toFixed(0)} 里 · ${(o.li/30).toFixed(1)} 日</span></div>`).join("")}
+        </div>
+        <div class="hint">一格 ${HEX.km} 公里 ≈ ${HEX.li} 汉里；常行 30 里/日，一旬 ${(30*10/HEX.li).toFixed(1)} 格。</div>
+        <div class="sec">坐标（城层数据）</div>
+        <div class="mv">
+          <button onclick="nudge('${t.n}',0,0.05)">↑</button>
+          <button onclick="nudge('${t.n}',0,-0.05)">↓</button>
+          <button onclick="nudge('${t.n}',-0.05,0)">←</button>
+          <button onclick="nudge('${t.n}',0.05,0)">→</button>
+          <span class="hint">${t.lon.toFixed(2)}°E / ${t.lat.toFixed(2)}°N</span>
+        </div>
+        <button class="btn" onclick="exportTowns()">导出城邑 JSON</button>
+        <div class="sec">同郡</div>
+        <div>${sibs.map(x => `<span class="chip" onclick="pickTown('${x.n}')">${x.n}</span>`).join("")
+              || '<span class="empty">本郡其余 ' + (j.n-1) + ' 县尚未铺点位</span>'}</div>
+        <div class="note">挪城只改这一行经纬，底图、郡界都不参与，改完导出即可当 MOD 替换。<br>
+        考订 A＝治所有定说；B＝常见考订，误差十余公里；C＝诸说不一，仅保证落在本郡境内。图上 C 级点略灰，可自行微调。</div>`;
+      return;
+    }
+  }
+
+  if(selJun){
+    const j = JU[selJun];
+    const towns = TOWNS.list.filter(t => t.jun === j.id);
+    const near = TERRITORY.adj.filter(a => a.includes(j.id))
+      .map(a => JU[a[0] === j.id ? a[1] : a[0]]).filter(Boolean);
+    p.innerHTML = `
+      <div class="sec">郡</div>
+      <div class="big">${j.name}</div>
+      <div class="sub">${j.n} 县 · 属 ${FAC[j.fac].name}</div>
+      <div class="kv">
+        <div><span>口</span><b>${(j.pop/10000).toFixed(1)} 万</b></div>
+        <div><span>占益州</span><b>${(j.pop/totalPop*100).toFixed(1)}%</b></div>
+        <div><span>县数</span><b>${j.n}</b></div>
+        <div><span>已定位</span><b>${towns.length}</b></div>
+      </div>
+      <div class="sec">相邻</div>
+      <div>${near.map(x => `<span class="chip" onclick="pickJun('${x.id}')">${x.name}</span>`).join("") || '<span class="empty">无</span>'}</div>
+      <div class="sec">城邑</div>
+      <div>${towns.map(t => `<span class="chip" onclick="pickTown('${t.n}')">${t.n}${t.rank===1?"（治）":""}</span>`).join("") || '<span class="empty">未铺</span>'}</div>
+      <div class="note">郡界不是手画的：每座城各领一片最近的方圆，同郡的连成一郡。挪城、加县、删县，界自动重算，不用改第二处。</div>`;
+    return;
+  }
+
+  const cnt = {};
+  TERRITORY.jun.forEach(j => { cnt[j.fac] = (cnt[j.fac]||0) + 1; });
+  p.innerHTML = `
+    <div class="sec">益州</div>
+    <div class="big">十二郡 · 一百一十八县</div>
+    <div class="sub">底图 / 郡界 / 城邑 三层分离</div>
+    <div class="kv">
+      <div><span>总口</span><b>${(totalPop/10000).toFixed(1)} 万</b></div>
+      <div><span>已定位城</span><b>${TOWNS.list.length}</b></div>
+      <div><span>郡国</span><b>12</b></div>
+      <div><span>县道</span><b>118</b></div>
+    </div>
+    <div class="sec">数据层</div>
+    <div class="legend">
+      <div><i style="background:#3f7196"></i>底图 BASE_MAP<span class="n">${BASE_MAP.version}</span></div>
+      <div><i style="background:#c8a25c"></i>郡界 TERRITORY<span class="n">${TERRITORY.version}</span></div>
+      <div><i style="background:#e8dcc4"></i>城邑 TOWNS<span class="n">${TOWNS.version}</span></div>
+    </div>
+    <div class="sec">势力</div>
+    <div class="legend">
+      ${Object.keys(FAC).map(k => `<div><i style="background:${FAC[k].color}"></i>${FAC[k].name}<span class="n">${cnt[k]||0} 郡</span></div>`).join("")}
+    </div>
+    <div class="note">底图只有山水与外廓，绝无城邑：换一张更精细的底图，城与郡只按经纬重投影，位置照旧。<br>疆域由城推导（每城各领一片最近方圆），所以挪城即改界，不存在「改了城忘了改界」这种事。</div>`;
+}
+
+window.pickJun = id => { selJun = id; selTown = null; drawAll(); };
+window.pickTown = n => { selTown = n; const t = TOWNS.list.find(x => x.n === n); if(t) selJun = t.jun; drawAll(); };
+window.nudge = (n, dlon, dlat) => {
+  const t = TOWNS.list.find(x => x.n === n);
+  if(!t) return;
+  t.lon = +(t.lon + dlon).toFixed(3);
+  t.lat = +(t.lat + dlat).toFixed(3);
+  drawAll();
+};
+window.exportTowns = () => {
+  const blob = new Blob([JSON.stringify(TOWNS, null, 2)], {type:"application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "towns-yi.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+};
+
+/* ---------- 开关 ---------- */
+const TG = {
+  t0: { key:"base",  fn:()=>{ L.base.style.display = show.base?"":"none"; L.base.style.opacity = show.water?1:1; drawBase(); } },
+  t1: { key:"terr",  fn:()=>{ drawTerr(); } },
+  t2: { key:"town",  fn:()=>{ drawTown(); } },
+  t3: { key:"water", fn:()=>{ drawBase(); } },
+  t4: { key:"label", fn:()=>{ drawTerr(); drawTown(); } },
+  t5: { key:"adj",   fn:()=>{ drawTerr(); } },
+  t6: { key:"townName", fn:()=>{ drawTown(); } },
+  t8: { key:"hex", fn:()=>{ drawHex(); } }
+};
+Object.keys(TG).forEach(id => {
+  const btn = document.getElementById(id);
+  btn.onclick = () => {
+    btn.classList.toggle("on");
+    show[TG[id].key] = btn.classList.contains("on");
+    TG[id].fn();
+  };
+});
+
+drawAll();
+</script>
+</body>
+</html>

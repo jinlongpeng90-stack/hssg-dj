@@ -1,0 +1,21 @@
+{
+  "source": "AWS Terrain Tiles (terrarium) z=8",
+  "crop": {
+    "lon0": 73.0,
+    "lon1": 136.0,
+    "lat1": 54.0,
+    "lat0": 16.0
+  },
+  "width": 2600,
+  "height": 1914,
+  "m_per_px": 2209.6,
+  "projection": "equirectangular, standard parallel 35N",
+  "tile_range": {
+    "z": 8,
+    "x0": 179,
+    "x1": 224,
+    "y0": 81,
+    "y1": 116
+  },
+  "note": "base map only, no cities, no labels"
+}

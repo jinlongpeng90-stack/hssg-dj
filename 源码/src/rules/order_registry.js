@@ -116,8 +116,9 @@ const OrderRegistry = (() => {
       addMil(`${c.n} 练兵已到顶（${vetName(cap)}）${(c.barr || 0) < 2 ? "，要练到老兵得先把兵营升到 2 级" : "，百战只能靠打仗"}`, "w");
       return true;
     }
-    const gr = c.troops / 1000 * K.vetTrain.grain, gold = c.troops / 1000 * K.vetTrain.gold;
-    if(c.grain < gr || S.gold < gold){ addMil(`${c.n} 练兵未成：钱粮不足（需 ${fmt(gr)} 石 ${fmt(gold)} 金）`, "w"); return false; }
+    /* v4.11 甲：金价走难度乘子（与 AI 同一报价 trainGoldOf），粮价不动；正常档 ×1 返回原值不取整 */
+    const gr = trainGrainOf(c), gold = trainGoldOf(c);
+    if(c.grain < gr || availGold() < gold){ addMil(`${c.n} 练兵未成：钱粮不足（需 ${fmt(gr)} 石 ${fmt(gold)} 金，可用 ${fmt(availGold())} 金）`, "w"); return false; }
     const before = c.vet || 0;
     c.grain -= gr; S.gold -= gold;
     c.vet = Math.min(cap, before + trainStepOf(c));
@@ -131,9 +132,10 @@ const OrderRegistry = (() => {
     const c = cityOf(o.city); if(!c || c.owner !== S.fac) return false;
     const lv = c.barr || 0;
     if(lv >= K.barr.max){ addMil(`${c.n} 兵营已满级（校场）`, "w"); return true; }
-    const gold = Math.round(K.barr.gold * Math.pow(K.barr.mul, lv));
-    const gr = Math.round(K.barr.grain * Math.pow(K.barr.mul, lv));
-    if(S.gold < gold || c.grain < gr){ addMil(`${c.n} 建营未成：需 ${fmt(gold)} 金 ${fmt(gr)} 石`, "w"); return false; }
+    /* v4.11 甲：金价走难度乘子（与 AI 同一报价 barracksGoldOf），粮价不动 */
+    const gold = barracksGoldOf(lv);
+    const gr = barracksGrainOf(lv);
+    if(availGold() < gold || c.grain < gr){ addMil(`${c.n} 建营未成：需 ${fmt(gold)} 金 ${fmt(gr)} 石（可用 ${fmt(availGold())} 金）`, "w"); return false; }
     S.gold -= gold; c.grain -= gr; c.barr = lv + 1;
     addMil(`${c.n} 兵营 ${lv} → ${lv + 1} 级（练兵上限 ${vetName(trainCapOf(c))}）`, "g");
     return true;
@@ -148,8 +150,15 @@ const OrderRegistry = (() => {
     if(n < 100){ addMil(`${c.n} 募兵未成：丁口已尽`); return false; }
     /* v14：募金价按本势力兵民比阶梯（600/800/1600/3000 金/千兵），越抽越贵 */
     const price = recruitGoldPer1000();
-    const gold = n / 1000 * price, gr = n / 1000 * K.recruit.grain;
-    if(S.gold < gold || c.grain < gr){ addMil(`${c.n} 募兵未成：钱粮不足（${fmt(price)} 金/千兵）`); return false; }
+    /* v4.03 R03：下单只估算；执行时按实际人数、兵民比与难度重算，先查「可用金」再冻结，
+       绝不冻结两遍；赠礼/练兵/修城/建仓等共用同一笔可用余额，不能动用冻结款 */
+    const gold = Math.max(0, Math.round(n / 1000 * price)), gr = n / 1000 * K.recruit.grain;
+    const avail = availGold();
+    if(avail < gold || c.grain < gr){
+      addMil(`${c.n} 募兵未成：${avail < gold ? `金不足，尚缺 ${fmt(gold - avail)} 金（可用 ${fmt(avail)}／需 ${fmt(gold)}）` : `粮不足（需 ${fmt(gr)} 石）`}（${fmt(price)} 金/千兵）`, "w");
+      return false;
+    }
+    S.frozen = goldFrozen() + gold;
     /* v37：新兵入营会稀释老兵——一城 4000 老兵加 3000 新卒，就不再是老兵城了 */
     const recArm = armNorm(c.recruitArm || armOfCity(c));
     c.vet = vetMix(c.vet, c.troops, 0, n);
@@ -175,13 +184,18 @@ const OrderRegistry = (() => {
     mine.filter(c => c.n !== hub.n && !isFront(c)).forEach(c => {
       const n = Math.round(c.troops * 0.6);
       if(n < 120) return;
-      const xs = marchXun(c, hub);
+      /* v4.03 R06（第三次回炉后只留玩家侧）：玩家集结沿可通行道路按总旬数选路（routePlan），
+         走不通就不发、不扣兵不扣粮；带粮按全程总旬数算 */
+      const plan = routePlan(c.n, hub.n, S.fac);
+      if(!plan) return;
+      const xs = plan.total;
       const need = n / 1000 * K.marchGrain * (xs + 1);
       if(c.grain < need) return;
       const takeMix = armMixTake(c, n);
       c.grain -= need;
-      S.armies.push(newArmy({ owner: S.fac, kind: "move", from: c.n, to: hub.n, troops: n,
-        grain: need, xunLeft: xs, xunAll: xs, mix: takeMix }));
+      const ga = newArmy({ owner: S.fac, kind: "move", from: c.n, to: plan.hops[0], troops: n,
+        grain: need, mix: takeMix, xunLeft: Math.max(1, plan.xs[0]), xunAll: Math.max(1, plan.xs[0]) });
+      sendVia(ga, plan, hub.n); S.armies.push(ga);
       moved += n; units++;
     });
     addMil(moved ? `集结：${units} 路共 ${fmt(moved)} 兵向 ${hub.n} 开拔` : "集结：后方已无兵可调",
@@ -229,19 +243,34 @@ const OrderRegistry = (() => {
     if(o.type !== "grain" && !b) return false;
     if(o.type === "move" && b.owner !== S.fac) return false;
     if(o.type === "attack" && b.owner === S.fac) return false;
-    /* v4.01：绕过 queueOrder 直接进 executeOrders 的毁约兜底——兵不出发，按背信弃义结算并消耗该令 */
+    /* v4.04 R07：执行时目标已归停战/同盟方（签约前未在列的旧令，或目标换主造成的新冲突）→ 暂停并提示：
+       不出发、不背约、不自动替玩家执行旧令；令留在军令栏等玩家撤单（按实付退点）或改令，停战到期自动恢复可执行。 */
     if((o.type === "attack" || o.type === "move") && b.owner && b.owner !== S.fac && diploPeace(S.fac, b.owner)){
-      if(o.type === "attack") diploBreach(b.owner);
-      return o.type === "attack";
+      if(!o.pausedPeace){
+        o.pausedPeace = b.owner;
+        const pm = `${a.n}→${b.n} ${o.type === "attack" ? "出征" : "调兵"}令暂停：目标已归${facName(b.owner)}（停战/同盟中），未出发、不背约；请撤单（返实付政令）或改令`;
+        addMil(pm, "w"); addLog(pm, "w");
+      }
+      return false;
     }
+    if(o.pausedPeace && !(b.owner && b.owner !== S.fac && diploPeace(S.fac, b.owner))) delete o.pausedPeace;
     const li = liOf(a, b), xs = marchXun(a, b);
+    /* v4.03 R06（第三次回炉后只留玩家侧）：玩家运粮沿可通行道路按总旬数选路（routePlan），
+       直连不通也走多段；彻底无路则不扣粮不建队、下旬可重试。调兵/出征仍按先验可达，不走多段。 */
+    const gplan = (o.type === "grain") ? routePlan(a.n, b.n, S.fac) : null;
+    if(o.type === "grain" && !gplan){ addMil(`${a.n}→${b.n} 运粮未成：无可通行道路（不扣粮，下旬可重试）`, "w"); return false; }
+    if(xs >= 90 && o.type !== "grain"){ addMil(`${a.n}→${b.n} ${o.type === "grain" ? "运粮" : "调兵"}未成：无直达通路（不扣粮不扣兵，下旬可重试）`, "w"); return false; }
     if(o.type === "grain"){
       const take = Math.min(o.n, Math.max(0, a.grain - 3000));
       if(take < 500) { addMil(`${a.n}→${b.n} 运粮未成：城中无余粮`); return false; }
+      const gxs = gplan.total;
       a.grain -= take;
-      S.armies.push(newArmy({ owner:a.owner, kind:"grain", from:a.n, to:b.n, troops:0,
-        grain: take * 0.75, xunLeft:xs, xunAll:xs }));
-      addMil(`运粮 ${fmt(take)} 石 → ${b.n}（路上折两成半，${xs} 旬到）`, "y");
+      const ga = newArmy({ owner:a.owner, kind:"grain", from:a.n, to:gplan.hops[0], troops:0,
+        grain: take * 0.75, xunLeft: Math.max(1, gplan.xs[0]), xunAll: Math.max(1, gplan.xs[0]) });
+      sendVia(ga, gplan, b.n); S.armies.push(ga);
+      addMil(gplan.hops.length > 1
+        ? `运粮 ${fmt(take)} 石 自 ${a.n} 沿 ${[a.n, ...gplan.hops].join("→")} 分 ${gplan.hops.length} 段转运（共 ${gxs} 旬，路上折两成半）`
+        : `运粮 ${fmt(take)} 石 → ${b.n}（路上折两成半，${gxs} 旬到）`, "y");
       return true;
     }
     const n = Math.min(o.n, a.troops);
@@ -290,11 +319,17 @@ const OrderRegistry = (() => {
     const c = cityOf(o.city); if(!c || c.owner !== S.fac) return false;
     if((c.fort || 0) >= 3){ addMil(`${c.n} 已是坚城，无可再修`); return false; }
     if(c.besieged){ addMil(`${c.n} 被围，不得兴工`, "w"); return false; }
-    const cost = K.fortCost[c.fort || 0];
-    if(S.gold < cost){ addMil(`${c.n} 修城未成：需 ${fmt(cost)} 金`, "w"); return false; }
+    /* v4.03 R04：含难度的最终金价＋徭役粮一次校验，全过才同时扣款扣粮升建筑 */
+    const cost = orderFinalGold(K.fortCost[c.fort || 0]);
+    const labor = Math.round(c.pop / 1000 * 8);   // 徭役耗粮
+    const avail = availGold();
+    if(avail < cost || c.grain < labor){
+      addMil(`${c.n} 修城未成：需 ${fmt(cost)} 金（可用 ${fmt(avail)}${avail < cost ? `，尚缺 ${fmt(cost - avail)}` : ""}）、${fmt(labor)} 石（现有 ${fmt(c.grain)} 石）`, "w");
+      return false;
+    }
     S.gold -= cost;
     c.fort = (c.fort || 0) + 1;
-    c.grain -= Math.round(c.pop / 1000 * 8);   // 徭役耗粮
+    c.grain -= labor;
     c.mood = clamp(c.mood - 2, 0, 100);
     addMil(`${c.n} 兴工，成 ${FORT_NAME[c.fort]}（守军战力 ×${K.fortMul[c.fort].toFixed(2)}）`, "g");
     return true;
@@ -306,9 +341,11 @@ const OrderRegistry = (() => {
     const lv = c.granary || 0;
     if(lv >= 3){ addMil(`${c.n} 仓廪已至三级，无可再扩`); return false; }
     if(c.besieged){ addMil(`${c.n} 被围，不得兴工`, "w"); return false; }
-    const cost = K.granaryCost[lv];
-    if(S.gold < cost.gold || c.grain < cost.grain){
-      addMil(`${c.n} 建仓未成：需 ${fmt(cost.gold)} 金、${fmt(cost.grain)} 石`, "w"); return false;
+    const cost0 = K.granaryCost[lv];
+    const cost = { gold: orderFinalGold(cost0.gold), grain: cost0.grain };
+    const avail = availGold();
+    if(avail < cost.gold || c.grain < cost.grain){
+      addMil(`${c.n} 建仓未成：需 ${fmt(cost.gold)} 金（可用 ${fmt(avail)}）、${fmt(cost.grain)} 石`, "w"); return false;
     }
     S.gold -= cost.gold; c.grain -= cost.grain;
     c.granary = lv + 1;
@@ -323,10 +360,12 @@ const OrderRegistry = (() => {
     const lv = c.jishi || 0;
     if(lv >= (K.jishiMax || 5)){ addMil(`${c.n} 集市已满级（${lv} 级）`, "w"); return false; }
     if(c.besieged){ addMil(`${c.n} 被围，不得兴工`, "w"); return false; }
-    const cost = K.jishiCost[lv];
-    if(!cost) return false;
-    if(S.gold < cost.gold || c.grain < cost.grain){
-      addMil(`${c.n} 建集市未成：需 ${fmt(cost.gold)} 金、${fmt(cost.grain)} 石（现 ${fmt(S.gold)} 金、${fmt(c.grain)} 石）`, "w");
+    const cost0 = K.jishiCost[lv];
+    if(!cost0) return false;
+    const cost = { gold: orderFinalGold(cost0.gold), grain: cost0.grain };
+    const avail = availGold();
+    if(avail < cost.gold || c.grain < cost.grain){
+      addMil(`${c.n} 建集市未成：需 ${fmt(cost.gold)} 金、${fmt(cost.grain)} 石（可用 ${fmt(avail)} 金、${fmt(c.grain)} 石）`, "w");
       return false;
     }
     S.gold -= cost.gold; c.grain -= cost.grain;
@@ -341,10 +380,12 @@ const OrderRegistry = (() => {
     const lv = c.jiuguan || 0;
     if(lv >= (K.jiuguanMax || 5)){ addMil(`${c.n} 酒馆已满级（${lv} 级）`, "w"); return false; }
     if(c.besieged){ addMil(`${c.n} 被围，不得兴工`, "w"); return false; }
-    const cost = K.jishiCost[lv];
-    if(!cost) return false;
-    if(S.gold < cost.gold || c.grain < cost.grain){
-      addMil(`${c.n} 建酒馆未成：需 ${fmt(cost.gold)} 金、${fmt(cost.grain)} 石（现 ${fmt(S.gold)} 金、${fmt(c.grain)} 石）`, "w");
+    const cost0 = K.jishiCost[lv];
+    if(!cost0) return false;
+    const cost = { gold: orderFinalGold(cost0.gold), grain: cost0.grain };
+    const avail = availGold();
+    if(avail < cost.gold || c.grain < cost.grain){
+      addMil(`${c.n} 建酒馆未成：需 ${fmt(cost.gold)} 金、${fmt(cost.grain)} 石（可用 ${fmt(avail)} 金、${fmt(c.grain)} 石）`, "w");
       return false;
     }
     S.gold -= cost.gold; c.grain -= cost.grain;
@@ -359,10 +400,12 @@ const OrderRegistry = (() => {
     const lv = c.sishu || 0;
     if(lv >= (K.sishuMax || 5)){ addMil(`${c.n} 私塾已满级（${lv} 级）`, "w"); return false; }
     if(c.besieged){ addMil(`${c.n} 被围，不得兴工`, "w"); return false; }
-    const cost = K.jishiCost[lv];
-    if(!cost) return false;
-    if(S.gold < cost.gold || c.grain < cost.grain){
-      addMil(`${c.n} 建私塾未成：需 ${fmt(cost.gold)} 金、${fmt(cost.grain)} 石（现 ${fmt(S.gold)} 金、${fmt(c.grain)} 石）`, "w");
+    const cost0 = K.jishiCost[lv];
+    if(!cost0) return false;
+    const cost = { gold: orderFinalGold(cost0.gold), grain: cost0.grain };
+    const avail = availGold();
+    if(avail < cost.gold || c.grain < cost.grain){
+      addMil(`${c.n} 建私塾未成：需 ${fmt(cost.gold)} 金、${fmt(cost.grain)} 石（可用 ${fmt(avail)} 金、${fmt(c.grain)} 石）`, "w");
       return false;
     }
     S.gold -= cost.gold; c.grain -= cost.grain;

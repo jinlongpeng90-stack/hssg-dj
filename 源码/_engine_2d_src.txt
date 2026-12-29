@@ -593,7 +593,7 @@ function gateBlock(a, b, fac){
   return gatesOn(a, b).some(g => g.owner && g.owner !== fac && g.troops > 0);
 }
 
-const APP_VER = "v4.02";   /* v39.16：header 右上角显示的版本号，改版必须同步这里与版本记录 */
+const APP_VER = "v4.11";   /* v39.16：header 右上角显示的版本号，改版必须同步这里与版本记录 */
 
 /* ============================================================================
    v39.20 界面三件（全部纯前端，不碰任何结算）
@@ -1413,6 +1413,124 @@ function marchXun(a, b){
   return Math.max(1, Math.ceil(r.li / (K.liPerXun * coef)));
 }
 
+/* ---------- v4.03 R06：多段运输（运粮／合兵） ----------
+   路网不一定有直连：房陵只连上庸、阴平道只连葭萌、鱼复只连朐忍，
+   以前 marchXun 返 99 就把整条线判死，粮队和援兵一律不动。
+   现在在城节点上按「总旬数最少」选路，只走「有路且无敌方兵关」的路段，
+   中转点必须是自家城（目标城除外）。途中中转城易主或下一段被封关，
+   就从当前节点重算；重算不出去再改送「可达且最缺粮的自家城」（重新求援），
+   队上粮一字不动；确实无处可去才就地并入当前城或原样散失，绝不带 99 旬上路。 */
+function routePlan(fromN, toN, fac){
+  if(!S || !S.towns || !S.towns[fromN] || !S.towns[toN]) return null;
+  if(fromN === toN) return null;
+  const dist = {}, prev = {}, done = {};
+  const nodes = Object.keys(S.towns);
+  nodes.forEach(k => { dist[k] = Infinity; });
+  dist[fromN] = 0;
+  for(let step = 0; step < nodes.length; step++){
+    let u = null, best = Infinity;
+    nodes.forEach(k => { if(!done[k] && dist[k] < best){ best = dist[k]; u = k; } });
+    if(!u) break;
+    done[u] = true;
+    if(u === toN) break;
+    (S.adj[u] || []).forEach(nb => {
+      const cv = cityOf(nb);
+      if(!cv || done[nb]) return;
+      const rd = roadOf(u, nb);
+      if(!rd) return;
+      if(nb !== toN && cv.owner !== fac) return;     /* 中转城必须是自家城 */
+      if(gateBlock(u, nb, fac)) return;              /* 敌关有兵封这一段 */
+      const w = Math.max(1, Math.ceil(rd.li / (K.liPerXun * (RCOEF[rd.t] || 1))));
+      const nd = dist[u] + w;
+      if(nd < dist[nb]){ dist[nb] = nd; prev[nb] = { p: u, xun: w }; }
+    });
+  }
+  if(!isFinite(dist[toN]) || !prev[toN]) return null;
+  const hops = [], xs = [];
+  let cur = toN;
+  while(cur !== fromN && prev[cur]){ hops.unshift(cur); xs.unshift(prev[cur].xun); cur = prev[cur].p; }
+  if(cur !== fromN || !hops.length) return null;
+  return { hops, xs, total: dist[toN] };
+}
+/* 按 plan 起第一段，余下各站记进 a.hops；a.final 记住最终目的地 */
+function sendVia(a, plan, fin, quiet){
+  a.final = fin;
+  a.hops = plan.hops.slice(1);
+  a.to = plan.hops[0];
+  const first = Math.max(1, plan.xs[0]);
+  a.xunLeft = a.xunAll = first;
+  a.prog = 0;
+  const c = cityOf(a.to);
+  if(c){ a.tlon = c.lon; a.tlat = c.lat; }
+  if(plan.hops.length > 1 && !quiet){
+    const mine = a.owner === S.fac;
+    const finOwn = cityOf(fin);
+    logWar(`↳ ${mine ? "我军" : facName(a.owner)}${a.kind === "grain" ? "运粮" : "调兵"} ${a.kind === "grain" ? fmt(a.grain) + " 石" : fmt(a.troops) + " 兵"} 自 ${a.from} 沿 ${plan.hops.join("→")} 分 ${plan.hops.length - 1} 段转运（共 ${plan.total} 旬）`,
+      "d", mine || !!(finOwn && finOwn.owner === S.fac));
+  }
+  return a;
+}
+/* 途中到站：中转城还在自家手里、下一段没被封 → 续下一段，不算到达 */
+function legContinue(a, dest){
+  if(!a.hops || (a.kind !== "grain" && a.kind !== "move")) return false;
+  const fin = a.final || a.to;
+  if(a.to === fin) return false;                    /* 已到终点，走正常到达结算 */
+  const nextN = a.hops[0];
+  const nc = nextN ? cityOf(nextN) : null;
+  if(nextN && nc && nc.owner === a.owner && !nc.besieged &&
+     roadOf(a.to, nextN) && !gateBlock(a.to, nextN, a.owner)){
+    const rd = roadOf(a.to, nextN);
+    const w = Math.max(1, Math.ceil(rd.li / (K.liPerXun * (RCOEF[rd.t] || 1))));
+    const fromN = a.to;
+    a.hops.shift();
+    a.from = fromN;
+    a.to = nextN;
+    a.xunLeft = a.xunAll = w;
+    a.prog = 0;
+    a.tlon = nc.lon; a.tlat = nc.lat;
+    return true;
+  }
+  /* 中转城易主 / 下一段封关：从当前节点重算到原终点，队上粮原样保留 */
+  const rep = routePlan(a.to, fin, a.owner);
+  if(rep){
+    const mine = a.owner === S.fac;
+    const curNode = a.to;
+    const keepGrain = a.grain;
+    logWar(`↳ ${mine ? "我军" : facName(a.owner)}${a.kind === "grain" ? "运粮" : "调兵"} 在 ${curNode} 遇路断（中转城／关卡易主），从当前节点重算：${curNode}→${rep.hops.join("→")}（共 ${rep.total} 旬，队上粮 ${fmt(keepGrain)} 石原样保留）`,
+      "d", mine || (dest && dest.owner === S.fac));
+    sendVia(a, rep, fin, true);
+    a.from = curNode;
+    return true;
+  }
+  /* 重新求援：改送「从当前节点可达、最缺粮的自家城」 */
+  const cands = citiesOf(a.owner).filter(c => c.n !== a.to)
+    .map(c => ({ c, plan: routePlan(a.to, c.n, a.owner) }))
+    .filter(x => x.plan)
+    .sort((x, y) => (x.c.grain / Math.max(1, x.c.troops)) - (y.c.grain / Math.max(1, y.c.troops)));
+  if(cands.length){
+    const pick = cands[0];
+    const mine = a.owner === S.fac;
+    const curNode2 = a.to;
+    const keepGrain2 = a.grain;
+    logWar(`↳ ${mine ? "我军" : facName(a.owner)}${a.kind === "grain" ? "运粮" : "调兵"} 原路已断，改送 ${pick.c.n}（${curNode2}→${pick.plan.hops.join("→")}，共 ${pick.plan.total} 旬，队上粮 ${fmt(keepGrain2)} 石保留）`,
+      "d", mine || pick.c.owner === S.fac);
+    sendVia(a, pick.plan, pick.c.n, true);
+    a.from = curNode2;
+    return true;
+  }
+  /* 实在走投无路：粮/兵就地并入当前城；当前城已非我方则原样散失（不跨郡乱送） */
+  if(dest && dest.owner === a.owner){
+    if(a.kind === "grain"){
+      dest.grain += a.grain;
+      logWar(`↳ 转运已无路，运粮 ${fmt(a.grain)} 石就地并入 ${a.to}`, "w", a.owner === S.fac || dest.owner === S.fac);
+    } else armyMergeIntoCity(dest, a);
+  } else {
+    logWar(`↳ 转运已无路且 ${a.to} 非我方，${a.kind === "grain" ? fmt(a.grain) + " 石粮" : fmt(a.troops) + " 兵"}就地散失`, "w", a.owner === S.fac);
+  }
+  a.hops = null; a.dead = true;
+  return true;
+}
+
 function atWar(a, b){ return a && b && a !== b; }  // 所有异势力皆敌（剧本 184 无同盟）
 
 /* ---------- v4.01 追加④第一刀：外交 v1（送礼／停战／结盟） ----------
@@ -1484,7 +1602,7 @@ function diploDropDead(){
   Object.keys(d.ally).forEach(f => { if(!diploAlive(f)) delete d.ally[f]; });
   Object.keys(d.giftN).forEach(f => { if(!diploAlive(f)) delete d.giftN[f]; });
 }
-function diploBreach(f){
+function diploBreach(f, why){
   if(!f || f === S.fac) return;
   const d = diploState();
   const wasAlly = (Number(d.ally[f]) || 0) > 0;
@@ -1494,14 +1612,14 @@ function diploBreach(f){
   delete d.ally[f];
   delete d.giftN[f];
   const kind = wasAlly ? "同盟" : (wasTruce ? "停战" : "协定");
-  const msg = `背信弃义：撕毁与${facName(f)}的${kind}，好感降至 −100（死仇）`;
+  const msg = `背信弃义：撕毁与${facName(f)}的${kind}，好感降至 −100（死仇）${why ? `（${why}）` : ""}`;
   addLog(msg, "w");
   addMil(msg, "w");
 }
 function diploCapture(f, name){
   if(!f || f === S.fac) return;
   const d = diploState();
-  if(diploPeace(S.fac, f)) diploBreach(f);
+  if(diploPeace(S.fac, f)) diploBreach(f, `在途军夺 ${name}`);
   const before = diploRelOf(f);
   const after = clamp(before + (Number(K.diplo.captureRel) || 0), -100, 100);
   d.rel[f] = after;
@@ -1545,6 +1663,7 @@ function diploGift(f){
   const g = K.diplo.giftGain || [8, 4, 2];
   const gain = g[Math.min(g.length - 1, cnt - 1)] || 0;
   S.cmd -= 1;
+  if(availGold() < K.diplo.giftGold){ toast(`可用金不足：送礼需 ${K.diplo.giftGold} 金`); return false; }
   S.gold -= K.diplo.giftGold;
   const after = clamp(before + gain, -100, 100);
   d.rel[f] = after;
@@ -1555,38 +1674,168 @@ function diploGift(f){
   render();
   return true;
 }
-function diploTruce(f){
-  const st = diploActionState(f, "truce");
-  if(!st.ok){ toast(st.reason); return false; }
-  const d = diploState();
-  d.truce[f] = K.diplo.truceXun;
-  S.cmd -= 1;
-  const msg = `与${facName(f)}停战 ${K.diplo.truceXun} 旬（耗 1 政令）`;
-  addLog(msg, "y");
-  addMil(msg, "g");
-  toast(msg);
-  render();
-  return true;
+/* ---------- v4.04 R07：签约前处理冲突军令（只撤针对签约方的令，按下单实付退点；先整组校验，失败完整还原） ---------- */
+function diploConflictOrders(f){
+  /* 冲突令＝目标城（含「征」多城队列的后续城）现归签约方 f 的出征令，或终点现归 f 的调兵令 */
+  const out = [];
+  (S.orders || []).forEach((o, i) => {
+    if(!o || (o.type !== "attack" && o.type !== "move")) return;
+    const tgts = [];
+    if(o.to) tgts.push(o.to);
+    if(o.type === "attack" && Array.isArray(o.queue)) o.queue.forEach(x => { if(x && tgts.indexOf(x) < 0) tgts.push(x); });
+    const hit = tgts.some(t => { const c = cityOf(t); return c && c.owner === f; });
+    if(hit) out.push({ i, o });
+  });
+  return out;
 }
-function diploAlly(f){
-  const st = diploActionState(f, "ally");
-  if(!st.ok){ toast(st.reason); return false; }
+function diploSignCheck(f, act){
+  /* 签约整组预校验：条约资格 → 逐条算实付退点 → 退点后余额够付 1 政令签约费 */
+  const st = diploActionState(f, act);
+  if(!st.ok) return { ok:false, reason:st.reason, conflicts:[], refund:0 };
+  const conflicts = diploConflictOrders(f);
+  let refund = 0;
+  for(const x of conflicts){
+    const paid = orderPaidCmd(x.o);
+    if(!isFinite(paid) || paid < 0) return { ok:false, reason:"冲突军令退点异常，签约未执行", conflicts:[], refund:0 };
+    refund += paid;
+  }
+  if(((Number(S.cmd) || 0) + refund - 1) < 0) return { ok:false, reason:"政令不足", conflicts:[], refund:0 };
+  return { ok:true, reason:"", conflicts, refund };
+}
+function diploSignApply(f, act){
+  const chk = diploSignCheck(f, act);
+  if(!chk.ok){ toast(chk.reason); return false; }
   const d = diploState();
   const hadTruce = (Number(d.truce[f]) || 0) > 0;
-  d.ally[f] = K.diplo.allyXun;
-  delete d.truce[f];
-  S.cmd -= 1;
-  const msg = `与${facName(f)}结盟 ${K.diplo.allyXun} 旬${hadTruce ? "（覆盖停战）" : ""}（耗 1 政令）`;
+  const snap = { cmd:S.cmd, orders:S.orders.slice(), truce:d.truce[f], ally:d.ally[f], xun:d.xun };
+  try {
+    const rm = chk.conflicts.map(x => x.o);
+    for(let k = S.orders.length - 1; k >= 0; k--){ if(rm.indexOf(S.orders[k]) >= 0) S.orders.splice(k, 1); }
+    S.cmd += chk.refund;
+    if(act === "ally"){ d.ally[f] = K.diplo.allyXun; delete d.truce[f]; }
+    else { d.truce[f] = K.diplo.truceXun; }
+    S.cmd -= 1;
+    if(!isFinite(S.cmd) || S.cmd < 0) throw new Error("政令结余异常");
+  } catch(err){
+    /* 任一步出错：整组完整还原（政令、军令队列与顺序、条约、好感一个不动） */
+    S.cmd = snap.cmd; S.orders = snap.orders;
+    if(snap.truce === undefined) delete d.truce[f]; else d.truce[f] = snap.truce;
+    if(snap.ally === undefined) delete d.ally[f]; else d.ally[f] = snap.ally;
+    toast("签约未成：已完整还原原军令与政令");
+    return false;
+  }
+  const extra = chk.conflicts.length ? `；先撤针对${facName(f)}的冲突军令 ${chk.conflicts.length} 条，按实付退 ${chk.refund} 政令` : "";
+  const ti = diploTreatyInfo(f);
+  const tiTxt = ti ? `；生效旬 第${ti.sinceOrd}旬，恢复进攻旬 第${ti.resumeOrd}旬` : "";
+  const msg = act === "ally"
+    ? `与${facName(f)}结盟 ${K.diplo.allyXun} 旬${hadTruce ? "（覆盖停战）" : ""}（耗 1 政令${extra}）${tiTxt}`
+    : `与${facName(f)}停战 ${K.diplo.truceXun} 旬（耗 1 政令${extra}）${tiTxt}`;
   addLog(msg, "y");
   addMil(msg, "g");
   toast(msg);
   render();
   return true;
 }
+function diploConflictHtml(f, act, chk){
+  const actName = act === "ally" ? "结盟" : "停战";
+  const xun = act === "ally" ? K.diplo.allyXun : K.diplo.truceXun;
+  const rows = chk.conflicts.map(x => {
+    const o = x.o; const a = cityOf(o.from), b = cityOf(o.to);
+    const q = (o.type === "attack" && Array.isArray(o.queue) && o.queue.length) ? ` 等 ${o.queue.length + 1} 城` : "";
+    const kind = o.type === "attack" ? "出征" : "调兵";
+    return `<div data-conflict-row="${x.i}" style="font-size:12px;margin:4px 0;padding:4px 6px;border-left:2px solid #c8a25c;background:#201d15">${kind}｜发城 <b>${a ? a.n : o.from}</b>｜目标 <b>${b ? b.n : o.to}</b>${q}｜人数 <b>${fmt(o.n)}</b>｜退点 <b style="color:#8fb27a">+${orderPaidCmd(o)}</b></div>`;
+  }).join("");
+  return `<div class="big">签约前处理冲突军令 · 与${facName(f)}${actName}</div>
+    <div class="sub">签约费 1 政令（${actName} ${xun} 旬）。下列军令的目标现属${facName(f)}，条约生效后再执行会造成背约，确认后按「下单实付」撤单退点；第三方军令与命令顺序保留不动。</div>
+    ${rows}
+    <div class="note" data-conflict-sum="1">共 ${chk.conflicts.length} 条冲突军令，撤单退 ${chk.refund} 政令；扣签约费 1 政令后余 ${(Number(S.cmd) || 0) + chk.refund - 1} 政令。放弃签约则原军令全保留、政令不动。</div>
+    <div class="row"><button class="btn gold" data-uact="diploSignGo" data-arg="${f}" data-arg2="${act}">确认撤令并${actName}（退 ${chk.refund} 点）</button>
+      <button class="btn" data-uact="closeDlg">放弃签约（保留原军令）</button></div>`;
+}
+function diploOpenConflictDlg(f, act){
+  const chk = diploSignCheck(f, act);
+  if(!chk.ok){ toast(chk.reason); return false; }
+  const card = (typeof document !== "undefined") ? document.getElementById("dlgCard") : null;
+  if(!card) return false;
+  card.innerHTML = diploConflictHtml(f, act, chk);
+  openDlg();
+  return true;
+}
+function diploSignEntry(f, act){
+  const chk = diploSignCheck(f, act);
+  if(!chk.ok){ toast(chk.reason); return false; }
+  if(chk.conflicts.length){
+    /* 有冲突军令：先弹窗列清单（发城/目标/人数/退点/签约费），玩家确认才撤令签约；放弃则原样保留 */
+    if(diploOpenConflictDlg(f, act)) return false;
+  }
+  return diploSignApply(f, act);
+}
+function diploTruce(f){ return diploSignEntry(f, "truce"); }
+function diploAlly(f){ return diploSignEntry(f, "ally"); }
+/* ---------- v4.05 R08：外交条约到期与在途交战（老板 2026-12-28 15:19 拍板乙） ----------
+   ① 签约不撤在途军令、继续原任务；在途夺城／夺关／夺最后一城，玩家与 AI 对称同罚（条约作废＋好感 −100＋背信弃义）。
+   ② 条约剩 1 旬为「最后受限旬」：先后手对调（AI 先→玩家后），玩家与 AI 均受限最后一次行动；全旬结束统一扣时。
+   ③ 界面显示「生效旬」「恢复进攻旬」。不新增 S 字段，S.diplo 键集仍为 rel/truce/ally/giftN/xun。 */
+function diploTreatyInfo(f){
+  const d = diploState();
+  if(!d) return null;
+  const al = Number(d.ally[f]) || 0, tr = Number(d.truce[f]) || 0;
+  const remain = Math.max(al, tr);
+  if(!(remain > 0)) return null;
+  const kind = al > 0 ? "ally" : "truce";
+  const total = kind === "ally" ? K.diplo.allyXun : K.diplo.truceXun;
+  const useTotal = Math.max(total, remain);
+  return {
+    kind, remain, total: useTotal,
+    label: kind === "ally" ? "同盟" : "停战",
+    sinceOrd: S.xun + remain - useTotal + 2,   /* 生效旬：第 N 旬（从 1 起算的旬号，与「已过 S.xun 旬」相差 1） */
+    resumeOrd: S.xun + remain + 2,             /* 恢复进攻旬：该旬起双方解禁可战 */
+    lastXun: remain === 1
+  };
+}
+function diploTreatyInfoText(f){
+  const ti = diploTreatyInfo(f);
+  if(!ti) return "";
+  return `${ti.label}生效旬 第${ti.sinceOrd}旬 · 恢复进攻旬 第${ti.resumeOrd}旬${ti.lastXun ? "（本旬为最后受限旬：先后手对调，AI 先→玩家后）" : ""}`;
+}
+function diploLastXun(){
+  if(!S) return false;
+  const d = (S.diplo && typeof S.diplo === "object") ? S.diplo : null;
+  if(!d) return false;
+  const ks = {};
+  Object.keys(d.truce || {}).forEach(f => { ks[f] = 1; });
+  Object.keys(d.ally || {}).forEach(f => { ks[f] = 1; });
+  for(const f of Object.keys(ks)){
+    if(!diploAlive(f)) continue;
+    if((Number(d.truce[f]) || 0) === 1 || (Number(d.ally[f]) || 0) === 1) return true;
+  }
+  return false;
+}
+function diploInflightTo(f){
+  /* 玩家已在途/围城、目标城现归 f 的出征军：签约不撤、继续原任务，抵达夺城按背约同罚 → 界面预警 */
+  const out = [];
+  if(!S || !f) return out;
+  (S.armies || []).forEach(a => {
+    if(!a || a.dead || a.owner !== S.fac || a.kind !== "attack") return;
+    const tg = cityOf(a.to);
+    if(tg && tg.owner === f) out.push(a);
+  });
+  return out;
+}
+function diploInflightHtml(f){
+  const list = diploInflightTo(f);
+  if(!list.length) return "";
+  const n = list.reduce((s, a) => s + (Number(a.troops) || 0), 0);
+  return `<div data-diplo-inflight="${f}" style="font-size:11px;color:#d0a24a;margin-top:4px">在途/围城军 ${list.length} 支（约 ${fmt(n)} 兵）正对${facName(f)}：签约不撤在途令、继续原任务，抵达夺城将按背约同罚（条约作废＋好感 −100）</div>`;
+}
 function diploTick(){
+  /* v4.05 R08：兼容旧调用 = 旬初清送礼计数 + 扣时；settle 里拆成 旬初 diploTouchXun()、全旬结束 diploTickCountdown() */
+  diploTouchXun();
+  diploTickCountdown();
+}
+function diploTickCountdown(){
   const d = diploState();
   if(!d) return;
-  diploTouchXun();
   Object.keys(d.truce).forEach(f => {
     let n = Number(d.truce[f]) || 0;
     if(!diploAlive(f) || n <= 0){ delete d.truce[f]; return; }
@@ -1772,12 +2021,17 @@ function initGame(facId, seed){
   const rnd = mulberry(seed || 184);
   S = {
     fac: facId, xun: 0, year: 184, month: 2,
+    /* v4.08：可存档的种子随机状态（rngNext 逐次推进一步；初值由 seed 推导，随 S 存档/读档恢复） */
+    rngSt: ((seed || 184) ^ 0x5bd1e995) | 0,
+    frozen: 0,   /* v4.03 R03：募兵冻结（已入营未月末结清的金） */
     towns: {}, armies: [], orders: [], log: [], mil: [],
     cmd: 0, gold: 2000, grainStock: 0, over: null, lastIncome: null, autoRelief: true,
     /* gold 给 2000 起手：募兵 800 金/千兵、修城 1200 金起，开局 0 金等于第一旬什么内政都点不动 */
     /* v14：月结 accumulator（户调/月饷/募兵支出，一月三旬一结）；aiGov 为各郡托管方针 */
     acc: { gold: 0, pay: 0, recruit: 0 }, aiGov: {}, warTab: "jun", warOpen: false,
     jishi: { acc: 0, last: 0, byFacAcc: {}, byFacLast: {} }, aiGold: {},
+    /* v4.07 R10①：AI 月度累计账（户调/军饷/募兵），与玩家 acc 同口径，月末 settleAiMonth 一次结清 */
+    aiAcc: { hu: {}, pay: {}, rec: {} },
     /* v39.73 第三批次 3A：旬末事件＋灾害状态（无存档，开局初始化） */
     pendingEvent: null, eventCd: 0, lastEventCity: null, eventSeq: 0, eventCityHist: [],
     lastAIEventXun: -999, lastDisasterJun: null, lastDisasterXun: -999, disJunLast: {},
@@ -1787,8 +2041,8 @@ function initGame(facId, seed){
     tribes: [],
     /* v4.01 追加④第一刀：外交 v1（玩家对 AI；不写存档） */
     diplo: { rel: {}, truce: {}, ally: {}, giftN: {}, xun: -1 },
-    /* v4.02 追加④第二刀：难度 v1 ＋ 胜利条件 v1（不写存档；默认 normal/free＝与 v4.01 逐字等价） */
-    diff: "normal", winGoal: "free", winHold: 0, winDone: ""
+    /* v4.02 追加④第二刀：难度 v1 ＋ 胜利条件 v1（v4.02～v4.07 不写存档；v4.08 起随 S 全量入档，默认 normal/free＝与 v4.01 逐字等价） */
+    diff: "normal", winGoal: "free", winHold: 0, winDone: "", winDoneMap: {}
   };
   /* 每县人口：郡人口按权重分（治所 2.5，其余 1） */
   const weight = {};
@@ -1879,6 +2133,160 @@ function mulberry(a){
     t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
     return ((t ^ t >>> 14) >>> 0) / 4294967296;
   };
+}
+
+/* ===================== v4.08 整体修复第六批：存档/读档 =====================
+   底层随机改「可存档的种子随机」：状态就是 S.rngSt（32 位整数），每次取数先把状态推进一格（mulberry32 同款混合），
+   输出 [0,1) 均匀分布；与原 Math.random() 同为连续均匀、不改任何概率常数。S 随存档保存 → 读档后随机序列续得上。
+   存档内容＝S 全量深拷贝＋GEN 活状态（在野武将走位/谋面/已仕等，不在 S 内但每旬会变）＋ARMY_SEQ＋元信息；
+   存储：localStorage 键 hssg_save_v1，单槽手动存档（不自动存档；UI 偏好键不入档）。 */
+function rngNext(){
+  let a = ((S && (S.rngSt | 0)) || 0) + 0x6D2B79F5 | 0;
+  if(S) S.rngSt = a;
+  let t = Math.imul(a ^ a >>> 15, 1 | a);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+}
+const SAVE_LS = "hssg_save_v1";
+const SAVE_MAX_CHARS = 4000000;
+let __saveConfirm = { act: null, until: 0 };
+function saveTimeText(ms){
+  const d = new Date(ms || 0);
+  const p = n => (n < 10 ? "0" : "") + n;
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}
+function savePack(){
+  const goal = WIN_GOALS[S.winGoal] || WIN_GOALS.free;
+  return {
+    kind: "hssg_save", schema: 1,
+    ver: APP_VER, at: Date.now(), atText: saveTimeText(Date.now()),
+    xun: S.xun, year: S.year, month: S.month,
+    fac: S.fac, facName: facName(S.fac),
+    diff: diffKey(), diffName: diffName(),
+    winGoal: S.winGoal, goalName: goal.name,
+    ARMY_SEQ: ARMY_SEQ,
+    S: JSON.parse(JSON.stringify(S)),
+    GEN: (typeof GEN !== "undefined" && GEN) ? JSON.parse(JSON.stringify(GEN)) : null
+  };
+}
+/* 返回 "" 合法；"ver" 版本不符；"bad" 结构损坏 */
+function saveValidate(o){
+  if(!o || typeof o !== "object" || Array.isArray(o)) return "bad";
+  if(o.kind !== "hssg_save") return "bad";
+  if(o.ver !== APP_VER) return "ver";
+  const s = o.S;
+  if(!s || typeof s !== "object" || Array.isArray(s)) return "bad";
+  if(typeof s.fac !== "string" || typeof s.xun !== "number" || !isFinite(s.xun)) return "bad";
+  if(!s.towns || typeof s.towns !== "object" || Array.isArray(s.towns)) return "bad";
+  const tn = Object.keys(s.towns);
+  if(tn.length < 60) return "bad";
+  for(const n of tn){
+    const c = s.towns[n];
+    if(!c || typeof c !== "object" || c.n !== n || typeof c.owner !== "string" ||
+       typeof c.troops !== "number" || !isFinite(c.troops) || typeof c.grain !== "number" || !isFinite(c.grain)) return "bad";
+  }
+  if(!Array.isArray(s.armies) || !Array.isArray(s.orders) || !Array.isArray(s.log)) return "bad";
+  if(typeof s.rngSt !== "number" || !isFinite(s.rngSt)) return "bad";
+  if(!(o.GEN === null || Array.isArray(o.GEN))) return "bad";
+  const seq = Number(o.ARMY_SEQ);
+  if(!isFinite(seq) || seq < 0) return "bad";
+  return "";
+}
+function readSaveInfo(){
+  let raw;
+  try { raw = localStorage.getItem(SAVE_LS); } catch(e){ return { ok: false, why: "unavail", msg: "存储不可用" }; }
+  if(raw == null || raw === "") return { ok: false, why: "empty", msg: "暂无存档" };
+  let o;
+  try { o = JSON.parse(raw); } catch(e){ return { ok: false, why: "bad", msg: "存档损坏，未读档" }; }
+  const v = saveValidate(o);
+  if(v === "ver") return { ok: false, why: "bad", msg: "存档版本不符，未读档" };
+  if(v) return { ok: false, why: "bad", msg: "存档损坏，未读档" };
+  return { ok: true, obj: o, raw: raw };
+}
+function saveSummaryOf(){
+  const inf = readSaveInfo();
+  if(inf.why === "unavail") return { state: "unavail", text: "存储不可用（无法读取本机存档）" };
+  if(inf.why === "empty") return { state: "empty", text: "暂无存档" };
+  if(inf.why === "bad") return { state: "bad", text: "存档无法读取（版本不符或已损坏）" };
+  const o = inf.obj;
+  const goal = (WIN_GOALS[o.winGoal] || WIN_GOALS.free).name;
+  const dm = o.month ? (MONTH[o.month] || (o.month + "月")) : "";
+  return { state: "ok", obj: o,
+    text: "第 " + o.xun + " 旬（" + o.year + "年" + dm + "）｜" + (o.facName || facName(o.fac)) + "｜难度 " + (o.diffName || DIFF_NAME[o.diff] || o.diff)
+        + "｜目标 " + goal + "｜存盘 " + (o.atText || saveTimeText(o.at)) + "｜版本 " + o.ver };
+}
+function doSaveGame(){
+  if(!S || !S.towns) return false;
+  let pack, txt2;
+  try { pack = savePack(); txt2 = JSON.stringify(pack); } catch(e){ toast("存档失败：存储不可用"); return false; }
+  if(!txt2 || txt2.length > SAVE_MAX_CHARS){ toast("存档失败：存档体积超限"); return false; }
+  try {
+    localStorage.setItem(SAVE_LS, txt2);
+    if(localStorage.getItem(SAVE_LS) !== txt2) throw new Error("verify failed");
+  } catch(e){ toast("存档失败：存储不可用"); return false; }
+  __saveConfirm = { act: null, until: 0 };
+  toast("已存档：第 " + S.xun + " 旬 · " + facName(S.fac) + " · 难度 " + diffName());
+  renderSaveBox();
+  return true;
+}
+function doLoadGame(){
+  const inf = readSaveInfo();
+  if(inf.why === "unavail"){ toast("读档失败：存储不可用"); return false; }
+  if(inf.why === "empty"){ toast("暂无存档"); return false; }
+  if(inf.why === "bad"){ toast(inf.msg || "存档损坏，未读档"); renderSaveBox(); return false; }
+  const o = inf.obj;
+  let newS, newGen = null;
+  try {
+    newS = JSON.parse(JSON.stringify(o.S));
+    if(Array.isArray(o.GEN)) newGen = JSON.parse(JSON.stringify(o.GEN));
+  } catch(e){ toast("存档损坏，未读档"); return false; }
+  /* 读档成功：整份替换局面与在野武将活状态，恢复军队序号；清空临时内存态（选中/模式/关卡选中/出征暂存队列） */
+  S = newS;
+  ARMY_SEQ = Math.max(1, Number(o.ARMY_SEQ) || 1);
+  if(newGen) GEN = newGen;
+  sel = null; selArmy = null; mode = null; selGate = null; splitFrom = 0;
+  try { window.__pickFrom = null; window.__gateArrows = []; } catch(e){}
+  if(typeof marchQueueReset === "function") marchQueueReset();
+  try { window.S = S; } catch(e){}
+  __saveConfirm = { act: null, until: 0 };
+  closeDlg();
+  render();
+  if(typeof updateCityQuickBar === "function") updateCityQuickBar();
+  toast("已读档：第 " + S.xun + " 旬 · " + facName(S.fac) + " · 难度 " + diffName());
+  return true;
+}
+function doDelSave(){
+  const inf = readSaveInfo();
+  if(inf.why === "unavail"){ toast("删除失败：存储不可用"); return false; }
+  if(inf.why === "empty"){ toast("暂无存档"); renderSaveBox(); return false; }
+  try { localStorage.removeItem(SAVE_LS); } catch(e){ toast("删除失败：存储不可用"); return false; }
+  __saveConfirm = { act: null, until: 0 };
+  toast("已删除存档");
+  renderSaveBox();
+  return true;
+}
+/* 读档 / 删除存档须连点两次（4 秒内第二下才生效）；第一次只把按钮改成「再点一次确认…」并提示 */
+function saveConfirmAction(act, fn){
+  const now = Date.now();
+  if(__saveConfirm.act === act && now <= __saveConfirm.until){
+    __saveConfirm = { act: null, until: 0 };
+    fn();
+    return;
+  }
+  __saveConfirm = { act: act, until: now + 4000 };
+  renderSaveBox();
+  toast(act === "loadGame" ? "再点一次「读档」确认（4 秒内有效）" : "再点一次「删除存档」确认（4 秒内有效）");
+}
+function renderSaveBox(){
+  const sum = document.getElementById("saveSummary");
+  if(!sum) return;
+  const inf = saveSummaryOf();
+  sum.textContent = inf.text;
+  const now = Date.now();
+  const pend = (__saveConfirm.act && now <= __saveConfirm.until) ? __saveConfirm.act : null;
+  const bl = document.getElementById("btnSaveLoad"), bd = document.getElementById("btnSaveDel");
+  if(bl) bl.textContent = (pend === "loadGame") ? "再点一次确认读档" : "读档";
+  if(bd) bd.textContent = (pend === "delSave") ? "再点一次确认删除" : "删除存档";
 }
 
 /* ---------- 派生 ---------- */
@@ -2054,6 +2462,43 @@ function siegeCost(c, cutOff){
   if(cutOff) cost *= K.adjRation;
   return cost;
 }
+/* v4.06 R11：城市粮情只读测算（不改任何数值、不写 S 字段）——净耗粮 / 预计断粮时间 / 最近粮队 / 预计缺粮间隔。
+   口径：净粮＝incomeOf(c).net；被围城＝−siegeCost(c, cutOff)（围城耗粮含守军+百姓，断粮道再 ×adjRation），与面板「净入粮」「粮够 N 旬」同源。
+   净粮不为负（净入/持平）时不报断粮日期；最近粮队=同主 kind=grain 在途来本城、xunLeft 最小者。 */
+function xunDateAfter(n){
+  const t = Math.max(0, (S.xun || 0) + (n || 0));
+  const cur = Math.max(0, S.xun || 0);
+  let m = (S.month || 1) + Math.floor(t / 3) - Math.floor(cur / 3), y = S.year || 184;
+  while(m > 12){ m -= 12; y++; }
+  return `${y}·${MONTH[m]}${XUN_LABEL[t % 3]}`;
+}
+function cityGrainIntel(c){
+  const i = incomeOf(c);
+  const bs = c.besieged ? siegeBook(c) : null;
+  const atk = bs ? FACE_ORDER.flatMap(f => bs.faces[f])[0] : null;
+  const ad = atk ? adjRatio(c, atk.owner) : null;
+  const cut = !!(ad && ad.r >= K.adjCut);
+  const sCost = c.besieged ? siegeCost(c, cut) : 0;
+  const net = c.besieged ? -sCost : i.net;
+  const out = Math.max(0, -net);
+  const convoys = (S.armies || []).filter(a => a && a.kind === "grain" && a.to === c.n && a.owner === c.owner && !a.dead && a.grain > 0 && (a.xunLeft || 0) > 0)
+    .sort((a, b) => (a.xunLeft || 0) - (b.xunLeft || 0));
+  const near = convoys[0] || null;
+  const g0 = Math.max(0, Number(c.grain) || 0);
+  let dryXun = null;          /* 不计粮队：第几旬末粮变负（净耗为 0 则不报） */
+  if(out > 0) dryXun = Math.floor(g0 / out) + 1;
+  let gapXun = dryXun;        /* 计入最近粮队后：距缺粮的旬数 */
+  let gapWhy = "";
+  if(out > 0 && near){
+    const t = Math.max(1, near.xunLeft || 1);
+    if(t >= dryXun){ gapWhy = "最近粮队赶不上"; }
+    else {
+      const after = Math.max(0, g0 - t * out) + (Number(near.grain) || 0);
+      gapXun = t + Math.floor(after / out) + 1;
+    }
+  }
+  return { net, out, dryXun, gapXun, near, gapWhy, besieged: !!c.besieged, sCost };
+}
 /*__SRC_RULES_INCOME__*/
 /* v14：本势力兵民比（兵/在籍口），决定募兵阶梯价 */
 function facRatio(f){
@@ -2067,6 +2512,15 @@ function recruitGoldPer1000(){
   let g0 = K.recruitTier[K.recruitTier.length - 1].gold;
   for(const t of K.recruitTier){ if(r <= t.ratio){ g0 = t.gold; break; } }
   /* v4.02 难度 v1：玩家募兵金价随难度乘（一般档 ×1.00 → 返原值） */
+  const m = diffMul("cost");
+  return m === 1 ? g0 : Math.round(g0 * m);
+}
+/* v4.07 R10②：AI 募兵报价——与玩家 recruitGoldPer1000() 同一张兵民比阶梯表、同一个难度 cost 乘子，
+   只是兵民比取本势力自己的 facRatio(f)；玩家报价函数本身一字未改 */
+function recruitGoldPer1000Of(f){
+  const r = facRatio(f);
+  let g0 = K.recruitTier[K.recruitTier.length - 1].gold;
+  for(const t of K.recruitTier){ if(r <= t.ratio){ g0 = t.gold; break; } }
   const m = diffMul("cost");
   return m === 1 ? g0 : Math.round(g0 * m);
 }
@@ -2098,7 +2552,7 @@ const WIN_GOALS = {
   free:  { name: "自由沙盒", jun: 0,  tag: "",     desc: "只保留 灭亡／一统 两个终局，无阶段目标（与 v4.0 完全一致）" },
   small: { name: "立足自保", jun: 3,  tag: "小胜", desc: "占 3 郡且连续保持 5 旬 → 记「【小胜】」，对局继续" },
   mid:   { name: "称霸一方", jun: 6,  tag: "中胜", desc: "占 6 郡且连续保持 5 旬 → 记「【中胜】」，对局继续" },
-  big:   { name: "一统益州", jun: 12, tag: "大胜", desc: "12 郡全归 → 沿用现有「一统」终局（本项只作展示说明）" }
+  big:   { name: "一统益州", jun: 12, tag: "大胜", desc: "全城归一（益州所有城池尽归玩家）→ 直接读现有「一统」终局；不套五旬计时，同局只记「大胜」一次" }
 };
 /* 占郡口径：郡治（rank===1 的城）归属判郡，与既有郡易主同一本账 */
 function playerSeatCount(){
@@ -2107,15 +2561,44 @@ function playerSeatCount(){
   return n;
 }
 function winHoldNeed(){ return (K.win && K.win.holdNeed) || 5; }
-/* 每旬结算后调用：连续保持计数＋达成只记一次；不改 S.over、不停对局 */
+/* v4.04 R09：小胜(small)、中胜(mid)各存独立已达成标记（S.winDoneMap）；改目标只清连续计数不清这里；同局每类只报一次。 */
+function winDoneMapOf(){
+  if(!S) return {};
+  if(!S.winDoneMap || typeof S.winDoneMap !== "object") S.winDoneMap = {};
+  return S.winDoneMap;
+}
+function winAlreadyDone(k){ return !!winDoneMapOf()[k]; }
+/* v4.05 R09「统一」终局（老板 15:19 拍板：全城归一）：12 郡治齐全但仍有敌县 → 提示「已控十二郡，尚余X」并列出残余县供定位 */
+function winUnifyLeft(){
+  if(!S || playerSeatCount() < 12) return [];
+  return allCities().filter(c => c.owner !== S.fac).map(c => c.n);
+}
+function winUnifyLeftText(){
+  const left = winUnifyLeft();
+  return left.length ? `已控十二郡，尚余${left.join("、")}` : "";
+}
+/* 每旬结算后调用：连续保持计数＋每类达成只记一次；不改 S.over、不停对局 */
 function winTick(){
   if(!S) return;
   const g = WIN_GOALS[S.winGoal] || WIN_GOALS.free;
   if(!g.jun){ S.winHold = 0; return; }
+  if(S.winGoal === "big"){
+    /* v4.05 R09：一统目标直接读终局结果（checkEnd 判「胜」＝全城归一），不套五旬计时；同局每类只报一次，标记仍存 winDoneMap */
+    S.winHold = 0;
+    if(S.over === "胜" && !winAlreadyDone("big")){
+      winDoneMapOf().big = true;
+      S.winDone = "big";
+      const msg = "【大胜】一统益州已达成（全城归一）";
+      addLog(msg, "y"); addMil(msg, "y");
+      if(typeof toast === "function") toast(msg);
+    }
+    return;
+  }
   const have = playerSeatCount();
   S.winHold = (have >= g.jun) ? (Number(S.winHold) || 0) + 1 : 0;
   const need = winHoldNeed();
-  if(S.winHold >= need && S.winDone !== S.winGoal){
+  if(S.winHold >= need && !winAlreadyDone(S.winGoal)){
+    winDoneMapOf()[S.winGoal] = true;
     S.winDone = S.winGoal;
     const msg = `【${g.tag}】${g.name}已达成（占 ${have} 郡，连续保持 ${need} 旬，对局继续）`;
     addLog(msg, "y");
@@ -2127,7 +2610,7 @@ function setWinGoal(g){
   if(!S || !WIN_GOALS[g]) return false;
   if(S.winGoal === g) return true;
   S.winGoal = g;
-  S.winHold = 0;      /* 改目标归零重算；winDone 作为「曾达成」保留到本局结束 */
+  S.winHold = 0;      /* v4.04 R09：改目标只清连续计数；已达成记录（S.winDoneMap / S.winDone）保留到本局结束，切回已达目标不再重复报喜 */
   addMil(`目标改为「${WIN_GOALS[g].name}」${WIN_GOALS[g].jun ? `（占 ${WIN_GOALS[g].jun} 郡连续 ${winHoldNeed()} 旬）` : "（无阶段目标）"}`, "d");
   if(typeof renderWar === "function") renderWar();
   if(typeof render === "function") render();
@@ -2163,12 +2646,31 @@ function playerOrderCostGold(o){
     default: return 0;
   }
 }
-function applyOrderCostDiff(goldCost){
+/* v4.03 R04：同一份「最终报价」供界面、排队、执行使用（含难度 cost 乘子）。
+   原「成功后按差额补扣/退还」整段删除——补差扣不到就消失，粮还会被扣成负数。 */
+function orderFinalGold(base){
+  const b = Math.round(Number(base) || 0);
   const m = diffMul("cost");
-  if(!goldCost || m === 1) return;
-  const delta = Math.round(goldCost * m) - goldCost;   /* >0 多扣，<0 返还 */
-  if(delta > 0) S.gold = Math.max(0, (Number(S.gold) || 0) - delta);
-  else if(delta < 0) S.gold = (Number(S.gold) || 0) - delta;
+  return m === 1 ? b : Math.round(b * m);
+}
+/* v4.11 甲：玩家建兵营/练兵金价跟随难度金价乘子 diffMul("cost")（粮价不动；正常档 ×1 与 v4.10 一字不差）。
+   练兵原金价未取整：乘子＝1 时返回原值（如 3500 兵＝52.5 金），非 1 档四舍五入 Math.round(原值×乘子)；
+   建营原金价本为整数 180/324/583，乘子＝1 返回原值，非 1 档 Math.round(基础金×乘子)。玩家与 AI 共用本组函数。 */
+function trainGoldPer1000Of(){ const g0 = K.vetTrain.gold; const m = diffMul("cost"); return m === 1 ? g0 : Math.round(g0 * m); }
+function trainGrainOf(c){ return c.troops / 1000 * K.vetTrain.grain; }
+function trainGoldOf(c){ const g0 = c.troops / 1000 * K.vetTrain.gold; const m = diffMul("cost"); return m === 1 ? g0 : Math.round(g0 * m); }
+function barracksGrainOf(lv){ return Math.round(K.barr.grain * Math.pow(K.barr.mul, lv)); }
+function barracksGoldOf(lv){ const g0 = Math.round(K.barr.gold * Math.pow(K.barr.mul, lv)); const m = diffMul("cost"); return m === 1 ? g0 : Math.round(g0 * m); }
+/* v4.03 R03：可用金 = 库金 − 已冻结（募兵执行即冻结，月末只扣一次并释放）。
+   募兵/练兵/建营/修城/建仓/集市/酒馆/私塾/送礼/设坛/三顾一律先看 availGold()。 */
+function goldFrozen(){ return Math.max(0, Math.round(Number(S.frozen) || 0)); }
+function availGold(){ return Math.max(0, (Number(S.gold) || 0) - goldFrozen()); }
+/* v4.07 R10②：AI 可用金＝S.aiGold − 本月经募兵已承诺未结（S.aiAcc.rec），与玩家 availGold() 同一口径；
+   AI 募兵/建仓/修城/集市/酒馆/私塾一律先查它，不能动用已承诺的募兵款 */
+function aiAvailGold(f){
+  const acc = (S && S.aiAcc) || {};
+  const rec = Number((acc.rec || {})[f]) || 0;
+  return Math.max(0, (Number(((S && S.aiGold) || {})[f]) || 0) - rec);
 }
 function recalcCmd(){
   const junN = new Set(citiesOf(S.fac).map(c => c.jun)).size;
@@ -2177,7 +2679,8 @@ function recalcCmd(){
   /* v4.02 难度 v1：政令获取乘子；一般档 ×1.00 → cmdMax 与原值一字不动 */
   const cm = diffMul("cmd");
   S.cmdMax = cm === 1 ? base : Math.max(1, Math.round(base * cm));
-  if(S.cmd === undefined || S.cmd > S.cmdMax) S.cmd = S.cmdMax;
+  /* v4.03 R05：切难度只更新「每旬新增量」，绝不把现有余额截成单旬额度（旧版 28 点被截成 11 点） */
+  if(S.cmd === undefined) S.cmd = S.cmdMax;
 }
 
 /* ---------- 军令 ---------- */
@@ -2232,6 +2735,39 @@ function queueOrder(o){
     if(c.besieged){ toast("此城被围，不得兴工"); return false; }
     if((c.sishu || 0) >= (K.sishuMax || 5)){ toast("私塾已满级"); return false; }
   }
+  /* v4.11 甲：修城/建仓/兵营满级下令即拒——不扣政令、不入军令队列；执行期 handleFort/handleGranary/handleBarracks 二次校验保留作兜底 */
+  if(o.type === "fort" || o.type === "granary" || o.type === "barracks"){
+    const c = cityOf(o.city);
+    if(c && c.owner === S.fac){
+      if(o.type === "fort" && (c.fort || 0) >= 3){ toast("修城已满级"); return false; }
+      if(o.type === "granary" && (c.granary || 0) >= 3){ toast("粮仓已满级"); return false; }
+      if(o.type === "barracks" && (c.barr || 0) >= K.barr.max){ toast("兵营已满级（校场）"); return false; }
+    }
+  }
+  /* v4.03 R03/R04：建造类下令前就用「含难度的最终报价」预校验可用金与城粮，
+     与界面、执行共用同一份报价；不够当场拦下、不扣政令（旧版先扣令、执行时才失败） */
+  if(o.type === "fort" || o.type === "granary" || o.type === "jishi" || o.type === "jiuguan" || o.type === "sishu"){
+    const c0 = cityOf(o.city);
+    if(c0 && c0.owner === S.fac){
+      let gold = 0, grain = 0, lv = 0, ok2 = true;
+      if(o.type === "fort"){
+        lv = c0.fort || 0;
+        if(lv >= 3) ok2 = false;
+        else { gold = orderFinalGold(K.fortCost[lv]); grain = Math.round(c0.pop / 1000 * 8); }
+      } else if(o.type === "granary"){
+        lv = c0.granary || 0;
+        if(lv >= 3) ok2 = false;
+        else { gold = orderFinalGold(K.granaryCost[lv].gold); grain = K.granaryCost[lv].grain; }
+      } else {
+        lv = c0[o.type] || 0;
+        const cost = K.jishiCost[lv];
+        if(!cost) ok2 = false;
+        else { gold = orderFinalGold(cost.gold); grain = cost.grain; }
+      }
+      if(ok2 && availGold() < gold){ toast(`可用金不足：需 ${fmt(gold)} 金，尚缺 ${fmt(gold - availGold())}${goldFrozen() ? `（已冻结 ${fmt(goldFrozen())} 金）` : ""}`); return false; }
+      if(ok2 && c0.grain < grain){ toast(`城粮不足：需 ${fmt(grain)} 石，现有 ${fmt(c0.grain)} 石`); return false; }
+    }
+  }
   /* v39.74：清剿流寇下令前先校验我方城/有活跃流寇/本旬未重复下令，失败不扣政令 */
   if(o.type === "subdue"){
     const c = cityOf(o.city);
@@ -2267,15 +2803,21 @@ function queueOrder(o){
   const cost = orderCost(o);
   if(S.cmd < cost) { toast("政令不足"); return false; }
   S.cmd -= cost;
+  o.cmdPaid = cost;   /* v4.04 R07：记下单实付政令（0 = 零成本令），撤单/签约撤令一律按实付退点 */
   S.orders.push(o);
   addLog(orderText(o) + "（入本旬军令）", "d");
   /* v39.20 A：出征与调兵才有鼓声；征税、赈济这类不响，免得天天敲鼓 */
   if(o.type === "attack" || o.type === "move" || o.type === "gather") sfxDrum();
   return true;
 }
+function orderPaidCmd(o){
+  /* v4.04 R07：优先按「下单实付额」退点；老对象无记录时才回退现算，零成本不多退 */
+  if(o && o.cmdPaid !== undefined && o.cmdPaid !== null) return Math.max(0, Number(o.cmdPaid) || 0);
+  return Math.max(0, orderCost(o));
+}
 function cancelOrder(i){
   const o = S.orders[i]; if(!o) return;
-  S.cmd += orderCost(o);
+  S.cmd += orderPaidCmd(o);
   S.orders.splice(i, 1);
 }
 function orderText(o){
@@ -2317,9 +2859,8 @@ function orderText(o){
 function executeOrders(){
   const left = [];
   S.orders.forEach(o => {
-    const baseCost = playerOrderCostGold(o);   /* v4.02 难度 v1：玩家建造类基准金耗 */
+    /* v4.03 R04：建造类执行体自己按最终报价校验并扣款，这里不再事后补差 */
     const ok = runOrder(o);
-    if(ok && baseCost) applyOrderCostDiff(baseCost);
     if(!ok) left.push(o);
   });
   S.orders = left;
@@ -2573,6 +3114,8 @@ function marchPhase(){
           "w", a.owner === S.fac || dest.owner === S.fac);
       }
       if(a.xunLeft <= 0){
+        /* v4.03 R06：多段运输——到中转节点先续下一段，不按「到达」结算 */
+        if(legContinue(a, dest)) return;
         arrive(a, dest);
       }
     } else if(a.state === "siege"){
@@ -2626,7 +3169,7 @@ function arrive(a, dest){
        「破围」= 围军 dead、城不再被围；只折损不解围不算破围 */
     const pRaise = r >= K.reliefSure ? 1 : (r <= K.reliefFloor ? 0
       : (r - K.reliefFloor) / (K.reliefSure - K.reliefFloor));
-    if(Math.random() < pRaise){
+    if(rngNext() < pRaise){
       const brokenTroops = Math.max(0, Number(e.troops) || 0);
       const brokenOwner = e.owner;
       e.dead = true;
@@ -3396,6 +3939,8 @@ function captureCity(army, c, why, tacInfo){
   c.owner = army.owner;
   /* v4.01：玩家夺 AI 势力一城，好感 −25（若在停战/同盟期则先按背信弃义降至 −100）；灭势力条目清掉 */
   if(army.owner === S.fac && old !== S.fac && typeof diploCapture === "function") diploCapture(old, c.n);
+  /* v4.05 R08：AI 在途/围城军夺玩家城（含最后一城）＝在途交战，与玩家夺城对称同罚：条约作废、好感 −100、记「背信弃义」 */
+  if(army.owner !== S.fac && old === S.fac && typeof diploBreach === "function" && diploPeace(S.fac, army.owner)) diploBreach(army.owner, `在途军夺 ${c.n}`);
   /* v37：破城后的兵是两拨人——打进城的老兵 + 收编的降卒，精锐度按人头加权。
      v39.75：降卒按原城 armMix 收编并入，不覆盖原守军兵种。 */
   const vetAfter = vetMix(army.vet || 0, army.troops, c.vet || 0, join);
@@ -3508,19 +4053,109 @@ function captureCity(army, c, why, tacInfo){
 
 /* ---------- 经济结算 ---------- */
 /* ---------- 关卡（v32）：每旬结算 + 攻关 ---------- */
+/* v4.03 R02：关税收粮账。来源关／去向城／实收／待运／损耗分开记，面板逐关列出。
+   易主按保守临时口径（待老板拍板）：原主只结已入城部分，未入城的待运账当旬清零不重复入账，
+   新主自下一旬起另起账。 */
+function gateTaxLedger(){
+  if(!S.gateTax || typeof S.gateTax !== "object") S.gateTax = { by:{}, recv:0, toCity:0, pend:0, lost:0 };
+  const t = S.gateTax;
+  if(!t.by || typeof t.by !== "object") t.by = {};
+  if(!isFinite(t.recv)) t.recv = 0;
+  if(!isFinite(t.toCity)) t.toCity = 0;
+  if(!isFinite(t.pend)) t.pend = 0;
+  if(!isFinite(t.lost)) t.lost = 0;
+  return t;
+}
+/* 税粮去向（老板 2026-12-28 15:19 拍板最终口径）：
+   ①郡治也先查通路——郡治可达且是我方未被围城，才送郡治；
+   ②郡治不通路就找本郡**可达**的我方城（按道里近的优先）；
+   ③仍无路则不入城，按该关记「待运」（面板可见，不凭空消失、也不跨郡乱送）。 */
+/* 关不在路网节点上（关是两道之间的据点），所以「关能不能把粮运到某城」要按关两端的城在图上的连通判定：
+   从 g.a／g.b 出发在 S.adj 上做 BFS，能走到目标城即「有通路」。 */
+function gateRoadReach(g, c){
+  const start = [g.a, g.b].filter(x => !!x);
+  if(!start.length) return false;
+  const seen = new Set(start), q = start.slice();
+  while(q.length){
+    const x = q.shift();
+    if(x === c.n) return true;
+    const nb = S.adj[x] || [];
+    for(const y of nb){ if(!seen.has(y)){ seen.add(y); q.push(y); } }
+  }
+  return false;
+}
+function gateTaxDestOf(g, owner){
+  const pool = allCities().filter(c => c.jun === g.jun && c.owner === owner && !c.besieged);
+  if(!pool.length) return null;
+  const reach = pool.filter(c => gateRoadReach(g, c));
+  if(!reach.length) return null;
+  const seats = reach.filter(c => c.rank === 1);
+  const list = seats.length ? seats : reach;
+  return list.slice().sort((a, b) => liOf(g, a) - liOf(g, b))[0];
+}
+function gateTaxDest(g){ return gateTaxDestOf(g, S.fac); }
+/* 入城只到仓容为止，余数记「待运」（面板可见，不再凭空消失） */
+function gateTaxGrain(g, amount){
+  const t = gateTaxLedger();
+  const key = g.n;
+  if(!t.by[key]) t.by[key] = { recv:0, pend:0, dest:"", lost:0 };
+  const b = t.by[key];
+  const dest = gateTaxDest(g);
+  const room = dest ? Math.max(0, grainCapOf(dest) - dest.grain) : 0;
+  const into = Math.min(amount, room);
+  if(into > 0){ dest.grain += into; t.recv += into; t.toCity += into; b.recv += into; }
+  const pend = amount - into;
+  if(pend > 0){ t.pend += pend; b.pend += pend; }
+  b.dest = dest ? dest.n : "（本郡无我方城）";
+  return into;
+}
+/* v4.07 R10①：AI 关税粮——与玩家同一条 R02/R06 通路判定（gateRoadReach、先本郡郡治后属县、按道里近、按仓容入城）；
+   AI 不写玩家「待运」台账，入不了城的余数不入账；一关只有一主，两家不重复入账 */
+function gateTaxGrainAi(g, amount){
+  const dest = gateTaxDestOf(g, g.owner);
+  if(!dest) return 0;
+  const room = Math.max(0, grainCapOf(dest) - dest.grain);
+  const into = Math.min(amount, room);
+  if(into > 0) dest.grain += into;
+  return into;
+}
+/* 易主（老板 2026-12-28 15:19 拍板最终口径）：待运粮**随关走归新主**——
+   原主只结「已入城」部分（recv 不动、不追加），未入城的待运账清零不入账（不计损耗、不记成原主损失）；
+   同一笔待运量随关挂到新主名下，新主自下一旬起另起待运账，两家绝不重复入账。 */
+function gateTaxOnOwnerChange(g, prevOwner){
+  const t = gateTaxLedger();
+  const b = t.by[g.n];
+  if(!b) return;
+  const pend = Math.max(0, Number(b.pend) || 0);
+  b.carried = pend;                          /* 随关走的待运量（新主继承，不计损耗） */
+  b.carriedFrom = prevOwner || null;
+  b.carriedTo = g.owner || null;
+  b.dest = g.owner ? "（已易主，待运随关归新主，新主下旬另起账）" : "（关已无主，待运随关待定）";
+  b.pendOwner = g.owner || null;
+}
+
 function gatePhase(){
   if(!S.gates) return;
   S.gates.forEach(g => {
+    const prevOwner = g.owner;
     /* 关门随郡走：所属郡的郡治换了主，无主的关跟着归新主（关是郡的门户） */
     const seat = allCities().find(t => t.jun === g.jun && t.rank === 1);
     /* 关门随郡走：占着郡里一座城都算数；一座城都不剩，关就丢了（关门不能孤悬敌后） */
     if(g.owner && !allCities().some(t => t.jun === g.jun && t.owner === g.owner)) g.owner = null;
     if(seat && !g.owner) g.owner = seat.owner;
     /* 过路税：归本方才收得到。这条线上的商旅走的就是这条路 */
+    if(prevOwner !== g.owner) gateTaxOnOwnerChange(g, prevOwner);
     if(g.owner === S.fac){
+      /* v4.03 R02：金即时入库只记一次，不再同时进 acc.gold（否则 settleMonth 重复结同笔金） */
       S.gold += K.gateTaxGold;
-      S.acc.gold += K.gateTaxGold;
-      S.acc.gateGrain = (S.acc.gateGrain || 0) + K.gateTaxGrain;
+      S.acc.gateGold = (S.acc.gateGold || 0) + K.gateTaxGold;   /* 账目「已收」，不参与月结加总 */
+      gateTaxGrain(g, K.gateTaxGrain);                          /* 税粮按通路入城，无路/满仓记待运 */
+    } else if(g.owner){
+      /* v4.07 R10①：AI 关收过路税——与玩家同一口径（K.gateTaxGold 入本势力 S.aiGold、K.gateTaxGrain 按同一条通路判定入本郡城）；
+         一关只有一主，走 AI 分支就不再走玩家分支，两家不重复入账 */
+      if(!S.aiGold) S.aiGold = {};
+      S.aiGold[g.owner] = (S.aiGold[g.owner] || 0) + K.gateTaxGold;
+      gateTaxGrainAi(g, K.gateTaxGrain);
     }
     /* v39.68：只对关内兵力 >0 的关每旬自动补 60；被撤空(=0)的关不再自动长兵，玩家重派后恢复。 */
     if(g.troops > 0) g.troops = Math.min(g.cap, g.troops + K.gateReplenish);
@@ -3637,6 +4272,17 @@ function economyPhase(){
   { const im = diffMul("inc"); S.acc.gold += (im === 1 ? fi.gold : Math.round(fi.gold * im)); }
   S.acc.pay += fi.guse;
   S.lastIncome = fi;
+  /* v4.07 R10①：AI 七势力常规收支与玩家同一套口径真实入账——户调（facIncome.gold×aiInc）、军饷（facIncome.guse）
+     按旬累计到 S.aiAcc，月末 settleAiMonth 一次结清进 S.aiGold；费率/常数全部沿用玩家既有值，不新造 */
+  {
+    const aim = diffMul("aiInc");
+    const aiAcc = aiAccOf();
+    [...new Set(allCities().map(c => c.owner))].filter(f => f && f !== S.fac).forEach(f => {
+      const afi = facIncome(f);
+      aiAcc.hu[f] = (aiAcc.hu[f] || 0) + (aim === 1 ? afi.gold : Math.round(afi.gold * aim));
+      aiAcc.pay[f] = (aiAcc.pay[f] || 0) + afi.guse;
+    });
+  }
   allCities().forEach(c => { c.besieged = 0; c.besiege = null; });
 }
 /* ---------- v33：治安与民变 ----------
@@ -3694,12 +4340,44 @@ const riotArmOf = c => Math.round(c.pop * K.riotArm);
 function settleMonth(){
   const net = S.acc.gold - S.acc.pay - S.acc.recruit;
   S.gold += net;
+  /* v4.03 R03：本月已入营的募兵款在这里只扣一次（记账走 S.acc.recruit），随后释放冻结；
+     未执行的撤单从不冻结，因此不会退已执行的费用 */
+  S.frozen = 0;
   if(S.gold < 0){
     S.gold = 0;
     addMil("府库空虚，军饷欠发，各城民心－3", "w");
     myCities().forEach(c => c.mood = clamp(c.mood - 3, 0, 100));
   }
   S.acc = { gold: 0, pay: 0, recruit: 0 };
+}
+/* v4.07 R10①：AI 月度累计账取值（缺字段自动补，旧局安全） */
+function aiAccOf(){
+  if(!S.aiAcc || typeof S.aiAcc !== "object") S.aiAcc = { hu: {}, pay: {}, rec: {} };
+  const a = S.aiAcc;
+  if(!a.hu || typeof a.hu !== "object") a.hu = {};
+  if(!a.pay || typeof a.pay !== "object") a.pay = {};
+  if(!a.rec || typeof a.rec !== "object") a.rec = {};
+  return a;
+}
+/* v4.07 R10①：AI 月末结算——与玩家 settleMonth 同一口径：本月户调 − 军饷 − 募兵并入户 S.aiGold；
+   净额令库金为负（欠饷）则归零，并按玩家同一口径该势力各城民心 −3。 */
+function settleAiMonth(){
+  const aiGold = S.aiGold || (S.aiGold = {});
+  const acc = aiAccOf();
+  const facs = new Set([...new Set(allCities().map(c => c.owner))].filter(f => f && f !== S.fac));
+  Object.keys(acc.hu).forEach(f => facs.add(f));
+  Object.keys(acc.pay).forEach(f => facs.add(f));
+  Object.keys(acc.rec).forEach(f => facs.add(f));
+  facs.forEach(f => {
+    const hu = Number(acc.hu[f]) || 0, pay = Number(acc.pay[f]) || 0, rec = Number(acc.rec[f]) || 0;
+    const net = hu - pay - rec;
+    aiGold[f] = (Number(aiGold[f]) || 0) + net;
+    if(aiGold[f] < 0){
+      aiGold[f] = 0;
+      citiesOf(f).forEach(c => c.mood = clamp(c.mood - 3, 0, 100));
+    }
+    acc.hu[f] = 0; acc.pay[f] = 0; acc.rec[f] = 0;
+  });
 }
 
 /* v39.68：集市季结。每 3 旬把本季三旬累加的集市金作为额外一笔加进 S.gold；
@@ -3724,7 +4402,7 @@ function settleJishi(){
   S.jishi.byFacLast = Object.assign({}, by);
   S.jishi.byFacAcc = {};
   S.jishi.acc = 0;
-  if(mine > 0) addMil(`集市季结：本季三旬累计 +${fmt(mine)} 金入府库（额外一笔，不替户调）`, "g");
+  if(mine > 0) addMil(`集市月结：本月三旬累计 +${fmt(mine)} 金入府库（额外一笔，不替户调）`, "g");
   return mine;
 }
 
@@ -3847,24 +4525,31 @@ function aiTurn(){
       .sort((a, b) => (a.jishi || 0) - (b.jishi || 0) || b.pop - a.pop)
       .slice(0, 1).forEach(c => {
         const jlv = c.jishi || 0, jc = K.jishiCost[jlv];
-        if(!jc || aiGold[f] < jc.gold || c.grain < jc.grain) return;
-        aiGold[f] -= jc.gold; c.grain -= jc.grain; c.jishi = jlv + 1;
+        if(!jc) return;
+        /* v4.07 R10②：金价与玩家同报价 orderFinalGold（一般档 ×1 与旧值一字不差），查 aiAvailGold 不透支 */
+        const jg = orderFinalGold(jc.gold);
+        if(aiAvailGold(f) < jg || c.grain < jc.grain) return;
+        aiGold[f] -= jg; c.grain -= jc.grain; c.jishi = jlv + 1;
       });
     /* v39.69：AI 酒馆同规则——同一 S.aiGold 专账、同造价表自建自升，不另开免费口子 */
     cs.filter(c => !c.besieged && (c.jiuguan || 0) < (K.jiuguanMax || 5))
       .sort((a, b) => (a.jiuguan || 0) - (b.jiuguan || 0) || b.pop - a.pop)
       .slice(0, 1).forEach(c => {
         const glv = c.jiuguan || 0, gc = K.jishiCost[glv];
-        if(!gc || aiGold[f] < gc.gold || c.grain < gc.grain) return;
-        aiGold[f] -= gc.gold; c.grain -= gc.grain; c.jiuguan = glv + 1;
+        if(!gc) return;
+        const gg = orderFinalGold(gc.gold);   /* v4.07 R10② 同报价 */
+        if(aiAvailGold(f) < gg || c.grain < gc.grain) return;
+        aiGold[f] -= gg; c.grain -= gc.grain; c.jiuguan = glv + 1;
       });
     /* v39.70：AI 私塾同规则——同一 S.aiGold 专账、同造价表自建自升；顺序 集市→酒馆→私塾 */
     cs.filter(c => !c.besieged && (c.sishu || 0) < (K.sishuMax || 5))
       .sort((a, b) => (a.sishu || 0) - (b.sishu || 0) || b.pop - a.pop)
       .slice(0, 1).forEach(c => {
         const slv = c.sishu || 0, sc = K.jishiCost[slv];
-        if(!sc || aiGold[f] < sc.gold || c.grain < sc.grain) return;
-        aiGold[f] -= sc.gold; c.grain -= sc.grain; c.sishu = slv + 1;
+        if(!sc) return;
+        const sg = orderFinalGold(sc.gold);   /* v4.07 R10② 同报价 */
+        if(aiAvailGold(f) < sg || c.grain < sc.grain) return;
+        aiGold[f] -= sg; c.grain -= sc.grain; c.sishu = slv + 1;
       });
     /* 1. 补兵：治所与富城 */
     cs.filter(c => !c.besieged && (c.rank === 1 || c.troops < c.pop * K.wantRatio)).forEach(c => {
@@ -3873,35 +4558,94 @@ function aiTurn(){
       const keepGrain = (c.troops / 1000) * K.upkeepGrain * 5;
       if(cap > 300 && c.grain > keepGrain + 3000 && c.mood > 45){
         const byGrain = Math.floor((c.grain - keepGrain) / K.recruit.grain * 1000);
-        /* 下限 80：两万口的小县每旬只能募 80 兵，卡在 200 会让小势力
+        /* 下限 100（v4.09 甲：AI 最低募兵 80→100，与玩家口径统一）：两万口的小县每旬只能募 100 兵，卡在 200 会让小势力
            （牂牁、益州郡）一旬都不募，六十旬兵数一动不动 */
-        const n = Math.min(cap, Math.max(80, Math.round(c.pop * 0.004)), Math.max(0, byGrain));
-        if(n < 80) return;
+        const n = Math.min(cap, Math.max(100, Math.round(c.pop * 0.004)), Math.max(0, byGrain));   /* v4.09 甲：AI 最低募兵 80→100 */
+        if(n < 100) return;   /* v4.09 甲：门槛同步 80→100 */
+        /* v4.07 R10②：AI 募兵不再免金——与玩家共用同一套募兵报价（本势力兵民比阶梯×难度 cost），
+           金记入 S.aiAcc.rec 月末随 settleAiMonth 扣（与玩家 S.acc.recruit 同口径）；先查 aiAvailGold 不透支、不缩编。
+           最低 100（v4.09 甲：由 80 改 100）、mood−1.5、不动 corv/pub/老兵 等非价格数量差异本刀不改（列待老板）。 */
+        const price = recruitGoldPer1000Of(f);
+        const rg = Math.max(0, Math.round(n / 1000 * price));
+        if(aiAvailGold(f) < rg) return;
+        const aiAccR = aiAccOf();
+        aiAccR.rec[f] = (aiAccR.rec[f] || 0) + rg;
         armMixAdd(c, armOfCity(c), n);
         c.grain -= n / 1000 * K.recruit.grain;
         c.mood = clamp(c.mood - 1.5, 0, 100);
       }
     });
-    /* 1.4 建仓：AI 也会给「粮压过仓容」的城加仓（同 AI 修城，免金、耗徭役粮）。
-       不加的话它每旬白白霉烂三成——AI 也会算这个账 */
-    cs.filter(c => !c.besieged && (c.granary || 0) < 2 && c.grain > grainCapOf(c) * 1.3)
+    /* 1.4 建仓：AI 也会给「粮压过仓容」的城加仓（v4.07 R10②：不再免金——金走 orderFinalGold(K.granaryCost[lv].gold)）。 */
+    cs.filter(c => !c.besieged && (c.granary || 0) < 3 && c.grain > grainCapOf(c) * 1.3)   /* v4.09 甲：AI 粮仓上限 2→3 级（与玩家同） */
       .sort((a, b) => b.grain - grainCapOf(b) - (a.grain - grainCapOf(a)))
       .slice(0, 1).forEach(c => {
         const cost = K.granaryCost[c.granary || 0];
         if(c.grain < cost.grain * 2) return;   // 建完还得养得起
+        /* v4.07 R10②：不再免金——与玩家同报价 orderFinalGold(K.granaryCost[lv].gold)，S.aiGold 实扣，先查可用金 */
+        const gcost = orderFinalGold(cost.gold);
+        if(aiAvailGold(f) < gcost) return;
+        aiGold[f] -= gcost;
         c.grain -= cost.grain;
         c.granary = (c.granary || 0) + 1;
       });
-    /* 1.5 修城：AI 也给前线县补工事（免金，但耗徭役粮、伤民心），否则一围就破 */
-    cs.filter(c => !c.besieged && (c.fort || 0) < 2 && c.grain > 20000 &&
+    /* 1.5 修城：AI 也给前线县补工事（v4.07 R10②：不再免金——金走 orderFinalGold(K.fortCost[lv])，仍耗徭役粮、伤民心） */
+    cs.filter(c => !c.besieged && (c.fort || 0) < 3 && c.grain > 20000 &&   /* v4.09 甲：AI 城防上限 2→3 级（与玩家同） */
       (S.adj[c.n] || []).some(n => cityOf(n) && cityOf(n).owner !== f))
       .sort((a, b) => (a.fort || 0) - (b.fort || 0) || a.troops - b.troops)
       .slice(0, 1).forEach(c => {
         const labor = c.pop * 8 / 1000;
         if(c.grain < labor + 5000) return;
+        /* v4.07 R10②：不再免金——与玩家同报价 orderFinalGold(K.fortCost[lv])，S.aiGold 实扣，先查可用金 */
+        const fcost = orderFinalGold(K.fortCost[c.fort || 0]);
+        if(aiAvailGold(f) < fcost) return;
+        aiGold[f] -= fcost;
         c.grain -= labor; c.fort = (c.fort || 0) + 1;
         c.mood = clamp(c.mood - 2, 0, 100);
       });
+    /* 1.6 建营/练兵（v4.10 甲：AI 与玩家同一套规则；AI 无政令→每旬每势力最多做 1 件「练兵或建营」）。
+       价格/上限/效果全部沿用 k.js 既有常量；v4.11 甲：金价与玩家同走难度 cost 乘子（barracksGoldOf / trainGoldOf 同一报价），粮价不动；
+       每旬每势力最多 1 件闸、先查 aiAvailGold 不透支的规则不变；
+       只用本势力 S.aiGold[f]（先查 aiAvailGold 不透支）＋该城粮支付，钱粮不够就不做。 */
+    (function(){
+      let done = false;
+      const can = cs.filter(c => !c.besieged && c.troops > 0);
+      if(!can.length) return;
+      const tryBuild = list => {
+        for(const c of list){
+          if(done) return;
+          const lv = c.barr || 0;
+          if(lv >= K.barr.max) continue;
+          const gold = barracksGoldOf(lv);   /* v4.11 甲：同玩家难度金价 */
+          const gr = barracksGrainOf(lv);
+          if(aiAvailGold(f) < gold || c.grain < gr) continue;
+          aiGold[f] -= gold; c.grain -= gr; c.barr = lv + 1; done = true;
+        }
+      };
+      /* ① 优先建营：有兵、兵营 <2 级（先够到能练老兵的 2 级）；营低、兵多、人口多的先建 */
+      tryBuild(can.filter(c => (c.barr || 0) < 2)
+        .sort((a, b) => (a.barr || 0) - (b.barr || 0) || b.troops - a.troops || b.pop - a.pop));
+      if(done) return;
+      /* ② 练兵：有兵、未到顶、钱粮够；精锐低、兵多的先练；同玩家扣 mood −1 */
+      for(const c of can.filter(c => (c.vet || 0) < trainCapOf(c) - 1e-6)
+        .sort((a, b) => (a.vet || 0) - (b.vet || 0) || b.troops - a.troops || b.pop - a.pop)){
+        const cap = trainCapOf(c);
+        const before = c.vet || 0;
+        if(before >= cap - 1e-6) continue;
+        const gr = trainGrainOf(c);   /* v4.11 甲：同玩家难度报价 */
+        const gold = trainGoldOf(c);
+        if(aiAvailGold(f) < gold || c.grain < gr) continue;
+        aiGold[f] -= gold; c.grain -= gr;
+        c.vet = Math.min(cap, before + trainStepOf(c));
+        c.mood = clamp(c.mood - 1, 0, 100);   /* v4.10 甲：同玩家 操练扰民 */
+        done = true;
+        break;
+      }
+      if(done) return;
+      /* ③ 全部练到顶还有余钱：把已到 2 级的营升 3 级校场（每次练 0.7 档） */
+      tryBuild(can.filter(c => (c.barr || 0) === 2)
+        .sort((a, b) => b.troops - a.troops || b.pop - a.pop));
+    })();
+
     /* 2. 运粮：缺粮城从最近富城调；本旬已在路上的城不重复下单，免得来回搬运把粮烧在路上 */
     const pending = new Set(S.armies.filter(a => a.kind === "grain" && a.owner === f).map(a => a.to));
     cs.forEach(c => {
@@ -3914,6 +4658,7 @@ function aiTurn(){
           const gap = Math.ceil(need - c.grain);
           const take = Math.min(Math.round(d.grain * 0.3), Math.max(gap, 4000), 25000);
           if(take > 1500){
+            /* v4.03 第三次回炉：AI 运粮回 v4.02 既有口径（不走新多段），AI 侧平衡未获授权不改 */
             d.grain -= take;
             const xs = marchXun(d, c);
             pending.add(c.n);
@@ -3956,10 +4701,12 @@ function aiTurn(){
           const keep = c.rank === 1 ? Math.max(Math.round(c.troops * 0.45), 1200) : 0;
           const n = Math.round((c.troops - keep) * 0.8);
           if(n < 120) return;
+          /* v4.03 第三次回炉：AI 合兵回 v4.02 既有口径（不走新多段） */
           const xs = marchXun(c, hub);
           /* 带粮要带「行军粮 + 落地后六旬口粮」，不能只带路上那份：
              兵搬到 hub 而粮留在原地，hub 两千兵一旬就吃空仓，接着每旬逃散——
-             AI 兵力一路腰斩（永昌 60,000 兵 60 旬打到 9,000）就是这么来的 */
+             AI 兵力一路腰斩（永昌 60,000 兵 60 旬打到 9,000）就是这么来的。
+             全程路粮 ≥ 总旬数 × 每旬耗，带不够就不发（到达早于断粮才算成立） */
           const need = n / 1000 * K.marchGrain * (xs + 2) + n / 1000 * K.upkeepGrain * 6;
           if(c.grain < need * 1.1) return;
           const takeMix = armMixTake(c, n); c.grain -= need;
@@ -4037,7 +4784,7 @@ function govTurn(){
       cs.forEach(c => {
         const cap = guardCap(c);
         if(c.troops < cap && c.grain > 3000){
-          const n = Math.min(cap - c.troops, Math.max(80, Math.round(c.pop * 0.004)));
+          const n = Math.min(cap - c.troops, Math.max(100, Math.round(c.pop * 0.004)));   /* v4.11 甲：托管·守募兵下限 80→100（与 AI 最低募兵 100 一致） */
           armMixAdd(c, armOfCity(c), n); c.grain -= n / 1000 * K.recruit.grain;
         }
       });
@@ -4050,6 +4797,7 @@ function govTurn(){
     if(!hub) return;
     cs.filter(c => c.n !== hub.n && !isFront(c) && c.troops > 200).forEach(c => {
       const n = Math.round(c.troops * 0.6);
+      /* v4.03 第三次回炉：郡守集兵回 v4.02 既有口径（不走新多段） */
       const xs = marchXun(c, hub);
       const need = n / 1000 * K.marchGrain * (xs + 1);
       if(c.grain < need) return;
@@ -4265,7 +5013,7 @@ function genPickStep(from, nb){
   let sum = 0;
   const ws = nb.map(c => { const w = genStepW(from, c); sum += w; return w; });
   if(sum <= 0) return null;
-  let r = Math.random() * sum;
+  let r = rngNext() * sum;
   for(let i = 0; i < nb.length; i++){ r -= ws[i]; if(r < 0) return nb[i]; }
   return nb[nb.length - 1];
 }
@@ -4292,8 +5040,8 @@ function genPhase(){
        改前是无条件 0.70，等于隔着半张地图也往那儿走，不像人，像被吸铁石拽 */
     if(campD && campD[g.c] !== undefined){
       if(campD[g.c] <= K.genCampNear){
-        if(Math.random() < K.genCampPick){ g.prev = g.c; g.prevX = S.xun; g.c = camp.city; g.stepIn = genGap(g.t) - 1; return; }
-      } else if(Math.random() < K.genCampFar){
+        if(rngNext() < K.genCampPick){ g.prev = g.c; g.prevX = S.xun; g.c = camp.city; g.stepIn = genGap(g.t) - 1; return; }
+      } else if(rngNext() < K.genCampFar){
         const toward = nb.filter(c => campD[c.n] !== undefined && campD[c.n] < campD[g.c])
                          .sort((a, b) => campD[a.n] - campD[b.n])[0];
         if(toward){ g.prev = g.c; g.prevX = S.xun; g.c = toward.n; g.stepIn = genGap(g.t) - 1; return; }
@@ -4349,7 +5097,7 @@ function jiuguanTierProbs(lv){
 }
 function jiuguanRollTier(lv){
   const p = jiuguanTierProbs(lv);
-  let r = Math.random();
+  let r = rngNext();
   for(const t of ["甲", "乙", "丙", "丁"]){
     if(r < p[t]) return t;
     r -= p[t];
@@ -4367,7 +5115,7 @@ function jiuguanPhase(){
     const tier = jiuguanRollTier(L);
     const pool = GEN.filter(g => !g.f && !g.capturedBy && g.c === c.n && g.t === tier && !genMet(g));
     if(!pool.length) return;
-    const g = pool[Math.floor(Math.random() * pool.length)];
+    const g = pool[Math.floor(rngNext() * pool.length)];
     if(genMeet(g, "jiuguan")){
       c.jiuguanMeet = (c.jiuguanMeet || 0) + 1;
       metN++;
@@ -4390,7 +5138,7 @@ function meetPhase(){
       let p = (K.genMeetBase[g.t] || 0) * moodK;
       if(c.rank === 1) p *= K.genMeetSeat;
       if(camp && camp.city === c.n) p *= K.genMeetCamp;
-      if(Math.random() < p && genMeet(g, "city")) n++;
+      if(rngNext() < p && genMeet(g, "city")) n++;
     }
   }
 }
@@ -4399,8 +5147,8 @@ function meetPhase(){
 function genMeetArrive(c){
   if(!GEN || !c || c.owner !== S.fac) return;
   const pool = GEN.filter(g => !g.f && !g.capturedBy && g.c === c.n && !genMet(g));
-  if(pool.length && Math.random() < K.genMeetMarch)
-    genMeet(pool[Math.floor(Math.random() * pool.length)], "march");
+  if(pool.length && rngNext() < K.genMeetMarch)
+    genMeet(pool[Math.floor(rngNext() * pool.length)], "march");
 }
 
 /* 寻访：1 令主动去碰，对该城所有未谋面的人各掷一次。失败也要报一条，不然令花得莫名其妙 */
@@ -4415,7 +5163,7 @@ function genSearch(city){
     let p = K.genSearchBase[g.t] || 0;
     if(c.rank === 1) p += K.genSearchSeat;
     if(camp) p += K.genSearchCamp;
-    if(Math.random() < p && genMeet(g, "search")) got++;
+    if(rngNext() < p && genMeet(g, "search")) got++;
   });
   return { ok: got > 0, got, msg: got ? "" : "未见其人" };
 }
@@ -4469,7 +5217,7 @@ function genAiMeet(){
         if(g.met && g.met[f]) continue;
         let p = (K.genMeetBase[g.t] || 0) * moodK * K.genAiMeetMul;
         if(c.rank === 1) p *= K.genMeetSeat;
-        if(Math.random() < p){ g.met = g.met || {}; g.met[f] = (S.xun || 0) + 1; n++; }
+        if(rngNext() < p){ g.met = g.met || {}; g.met[f] = (S.xun || 0) + 1; n++; }
       }
     }
   }
@@ -4505,8 +5253,8 @@ function genAiHire(){
     }
     if(!pool.length) continue;
     tries++;
-    const pk = pool[Math.floor(Math.random() * pool.length)];
-    if(Math.random() < genHireP(pk.g, pk.c, f) * K.genAiMul){
+    const pk = pool[Math.floor(rngNext() * pool.length)];
+    if(rngNext() < genHireP(pk.g, pk.c, f) * K.genAiMul){
       pk.g.f = f;
       S.genAiXun = S.xun;
       S.genAiHireN = (S.genAiHireN || 0) + 1;   // 只在「AI 招贤招到人」时 +1，叛变/献城不算
@@ -4564,8 +5312,8 @@ function genLoyal(){
     if(!c || c.owner !== S.fac) return;
     const nb = (S.adj[c.n] || []).map(cityOf).filter(x => x && x.owner !== S.fac);
     if(!nb.length) return;
-    if(Math.random() >= K.loyDefectP) return;
-    const to = nb[Math.floor(Math.random() * nb.length)].owner;
+    if(rngNext() >= K.loyDefectP) return;
+    const to = nb[Math.floor(rngNext() * nb.length)].owner;
     const others = GEN.filter(x => x.f === S.fac && x.c === c.n && x.id !== g.id);
     if(others.length){
       g.f = to;
@@ -4598,7 +5346,7 @@ function genLoyal(){
     if(!c || c.owner !== S.fac || !c.besieged) return;
     const sieger = S.armies.find(a => !a.dead && a.state === "siege" && a.to === c.n && a.owner !== S.fac);
     if(!sieger || sieger.siege < 2) return;
-    if(Math.random() >= K.loyOpenGateP) return;
+    if(rngNext() >= K.loyOpenGateP) return;
     addLog(`🏳 ${g.n} 献 ${c.n} 于 ${facName(sieger.owner)}——围城日久，内应开门。`, "w");
     addMil(`⚠ ${c.n} 被献（${g.n}）`, "w");
     surrenderCity(sieger, c, `${g.n} 献城`);
@@ -4635,7 +5383,7 @@ function genHire(city, id){
     g = cand[0];
   }
   const p = genHireP(g, c);
-  if(Math.random() < p){
+  if(rngNext() < p){
     g.f = S.fac;
     return { ok: true, g, p };
   }
@@ -4649,7 +5397,7 @@ function genCampStart(city){
   S.camps = S.camps || [];
   const old = S.camps.find(cp => cp.city === city && S.xun < cp.cool);
   if(old) return { ok: false, msg: `${c.n} 刚办过，须歇 ${old.cool - S.xun} 旬` };
-  if(S.gold < K.genGoldCamp) return { ok: false, msg: `金不足 ${K.genGoldCamp}` };
+  if(availGold() < K.genGoldCamp) return { ok: false, msg: `金不足 ${K.genGoldCamp}（可用 ${availGold()}）` };
   S.gold -= K.genGoldCamp;
   S.camps.push({ city, fac: S.fac, until: S.xun + K.genCampXun,
                  cool: S.xun + K.genCampCool, active: true });
@@ -4679,7 +5427,7 @@ function genChaseStart(id){
   const reach = myCities().some(c =>
     c.jun === here.jun || (S.adj[c.n] || []).some(n => n === g.c));
   if(!reach) return { ok: false, msg: "隔得太远，请不动" };
-  if(S.gold < K.genGoldChase) return { ok: false, msg: `金不足 ${K.genGoldChase}` };
+  if(availGold() < K.genGoldChase) return { ok: false, msg: `金不足 ${K.genGoldChase}（可用 ${availGold()}）` };
   S.gold -= K.genGoldChase;
   /* v38 批 3：已见过面的人，第一次登门就该开价——他的「第一次登门」等于别人的第二次。
      于是两条路的档位都是 45/60/100（最坏 3 次），30% 那一档只留给 v35 老存档的 chase=0 */
@@ -4696,7 +5444,7 @@ function genChaseStart(id){
     return { ok: false, g, n: g.chase, first: true, msg: "初顾·见其人，未及深谈" };
   }
   const p = K.genChase[g.chase - 1];
-  if(Math.random() < p){
+  if(rngNext() < p){
     g.f = S.fac;
     return { ok: true, g, n: g.chase };
   }
@@ -4707,12 +5455,8 @@ function genChaseStart(id){
    上限压得比玩家低（玩家能到 2.0 老兵），这样「练过的兵」才是真优势。
    被围、缺粮时不长：城都快没了还操什么练。 */
 function vetPhase(){
-  allCities().forEach(c => {
-    if(c.owner === S.fac) return;
-    if((c.vet || 0) >= K.vetAiCap) return;
-    if(c.besieged || c.grain < c.troops / 1000 * 200) return;
-    c.vet = Math.min(K.vetAiCap, (c.vet || 0) + K.vetAiStep);
-  });
+  /* v4.10 甲：AI 改用与玩家同一套建营/练兵规则（见 aiTurn 1.6），v37 的 AI 缓坡（K.vetAiCap 1.2 封顶）停用；
+     玩家侧不经过本函数（本函数原本只处理非玩家城）。保留空函数体，维持 settle() 调用顺序不变。 */
 }
 
 /* ===================== v39.73 第三批次 3A：旬末事件＋蝗/旱/涝 =====================
@@ -5139,24 +5883,38 @@ function openEventCard(){
   openDlg();
 }
 
+/* v4.03 R01：一旬十日，三旬一月；界面同时显示「本月第几旬」与「已过几旬」 */
+const XUN_LABEL = ["上旬", "中旬", "下旬"];
+function xunIdxOf(){ return ((Math.max(0, (S && S.xun) || 0)) % 3); }
+
 function settle(){
   HSSG_MOD_CORE.fireHook("beforeSettle");
   if(S.over) return;
   if(S.pendingEvent) return;
   S.xun++;
-  diploTick();           /* v4.01：外交好感/停战/同盟计时每旬开头 −1，到 0 失效并记日志 */
+  diploTouchXun();       /* v4.05 R08：旬初只清送礼计数；条约扣时改为全旬结束统一 −1（diploTickCountdown） */
   S.aiNoise = 0;
   economyPhase();
   pubPhase();
   gatePhase();
   granaryPhase();
   supplyPhase();
-  executeOrders();
-  /* v38 批 2 修订：同旬寻访失败合并一条。11 城一起点寻访，原本要滚十几行「未见其人」，
-     真有用的【遇】被顶出视野——这不是截图问题，是玩家每旬都会撞的界面问题 */
-  if(S.genXunFail){ addLog(`【询】本旬寻访 ${S.genXunFail} 城，皆未见其人`, "d"); S.genXunFail = 0; }
-  guardFlow();
-  aiTurn();
+  /* v4.05 R08：条约剩 1 旬的最后受限旬对调先后手（AI 先→玩家后）；其余旬仍玩家先→AI 后。
+     无论谁先，条约期内双方都受限：玩家出征令走 R07 暂停/拦截，AI 出兵过滤停战/同盟目标。 */
+  const swapTurn = diploLastXun();
+  if(swapTurn){
+    aiTurn();
+    executeOrders();
+    if(S.genXunFail){ addLog(`【询】本旬寻访 ${S.genXunFail} 城，皆未见其人`, "d"); S.genXunFail = 0; }
+    guardFlow();
+  } else {
+    executeOrders();
+    /* v38 批 2 修订：同旬寻访失败合并一条。11 城一起点寻访，原本要滚十几行「未见其人」，
+       真有用的【遇】被顶出视野——这不是截图问题，是玩家每旬都会撞的界面问题 */
+    if(S.genXunFail){ addLog(`【询】本旬寻访 ${S.genXunFail} 城，皆未见其人`, "d"); S.genXunFail = 0; }
+    guardFlow();
+    aiTurn();
+  }
   govTurn();
   moralePhase();         /* v39.72 士2：govTurn 后、retreatPhase 前每旬士气结算与阈值，同旬执行强制撤退 */
   retreatPhase();        /* v39.22：撤退结算必须在 marchPhase 之前——那里面第一件事就是围城 */
@@ -5180,17 +5938,22 @@ function settle(){
      负粮在语义上就是「吃光了」，统一归零 */
   allCities().forEach(c => { if(!isFinite(c.grain) || c.grain < 0) c.grain = 0; });
   checkEnd();
-  winTick();             /* v4.02 胜利条件 v1：每旬结算后查占郡与连续保持（不改 S.over、不停对局） */
+  winTick();             /* v4.02 胜利条件 v1：每旬结算后查占郡与连续保持（不改 S.over、不停对局）；v4.05 一统目标改读终局结果 */
+  diploTickCountdown();  /* v4.05 R08：全旬结束统一扣时——本旬双方行动均受条约约束，旬末才 −1，到 0 下旬起解禁 */
   /* v14：月末（每三旬）一次结清本月户调 − 月饷 − 募兵支出 */
-  if(S.xun % 3 === 0){ settleMonth(); settleJishi(); }
+  if(S.xun % 3 === 0){ settleMonth(); settleAiMonth(); settleJishi(); }
   /* v39.68：先让当旬战后跌破 50 的在途军溃散并写战报，再清掉 0 兵空壳（运粮队 troops=0 例外） */
   disperseSmallArmies();
   S.armies = S.armies.filter(a => !a.dead && (a.kind === "grain" || a.troops > 0));
   recalc(new Date());
-  S.month++;
-  if(S.month > 12){ S.month = 1; S.year++; }
-  S.cmd = Math.min(S.cmdMax * 2, S.cmd + S.cmdMax);
-  S.orders = [];
+  /* v4.03 R01：三旬一月——月只在「上旬」开头推进一次（xun=1 起算，每 3 旬换月） */
+  if(S.xun > 0 && S.xun % 3 === 0){ S.month++; if(S.month > 12){ S.month = 1; S.year++; } }
+  /* v4.03 R05：每旬新增、允许积攒的两旬上限、现有余额三量分开；
+     旧余额已超过新档上限时先允许花掉（不补发、不截断），花回上限才恢复新增 */
+  const cmdCap = S.cmdMax * 2;
+  if(S.cmd < cmdCap) S.cmd = Math.min(cmdCap, S.cmd + S.cmdMax);
+  /* v4.04 R07：暂停中的旧军令（目标已归停战/同盟方）留到玩家撤单或停战到期，不静默吞令 */
+  S.orders = (S.orders || []).filter(o => o && o.pausedPeace);
   allCities().forEach(c => { c.hold = false; if(c.broken > 0) c.broken--; if(c.fug > 0) c.fug--; });
   if(S.aiNoise){ addLog(`（他国互攻 ${S.aiNoise} 起，与本境无关，已略）`, "d"); S.aiNoise = 0; }
   diploDropDead();       /* v4.01：本旬若有无城势力（含 AI 互攻所灭），外交条目与停战/同盟即时清掉 */
@@ -7202,6 +7965,8 @@ function drawArmies(){
   L.army.innerHTML = "";
   const zs = zoomShrink();
   S.armies.forEach(a => {
+    /* v4.08 渲染只读：箭头朝向只在局部变量 angDraw 里算，不再写回 S.armies[].ang —— 渲染/读档后重绘不改 S 任何叶子，存档前后逐字节可比 */
+    let angDraw = a.ang;
     const [x, y0] = px2(a.lon, a.lat);
     const y = y0 + isoTagLift(a.lon, a.lat);   /* 2.5D：部队所在格高程，箭头/粮块/热区/选中环 */
     /* v39.21（豆姐 1640 派活 §2.2）：箭头/部队块按**所属势力**着色。
@@ -7231,7 +7996,7 @@ function drawArmies(){
           "stroke-opacity":.6, "stroke-width":1.15 * zf, "stroke-linejoin":"round" }));
         g.appendChild(el("polyline", { points: poly(rest), fill:"none", stroke:col,
           "stroke-opacity":.28, "stroke-dasharray":"2 3", "stroke-width":.95 * zf }));
-        if(a.ang === undefined) a.ang = ap.ang;
+        if(angDraw === undefined) angDraw = ap.ang;
       } else {
         const t = cityOf(a.to);
         if(t){
@@ -7244,14 +8009,14 @@ function drawArmies(){
     } else if(a.state === "siege"){
       /* 围城时箭头永远指着城 */
       const t = cityOf(a.to);
-      if(t){ const [tx0, ty0] = px2(t.lon, t.lat); const tx = tx0, ty = ty0 + isoTagLift(t.lon, t.lat); a.ang = Math.atan2(ty - y, tx - x) * 180 / Math.PI; }   /* 起点已按卡6抬，终点也要抬，否则围山城箭头角度偏 2–6° */
+      if(t){ const [tx0, ty0] = px2(t.lon, t.lat); const tx = tx0, ty = ty0 + isoTagLift(t.lon, t.lat); angDraw = Math.atan2(ty - y, tx - x) * 180 / Math.PI; }   /* 起点已按卡6抬，终点也要抬，否则围山城箭头角度偏 2–6° */
     }
     if(a.kind === "grain"){
       g.appendChild(el("rect", { x:x - 3.2*zf, y:y - 3.2*zf, width:6.4*zf, height:6.4*zf, fill:"#8fb27a",
         stroke:"#1a160f", "stroke-width":.6 * zf }));
     } else {
       /* v33：三角改箭头（带凹口），按路的方向转，不再一律朝上 */
-      const ang = isFinite(a.ang) ? a.ang : 0;
+      const ang = isFinite(angDraw) ? angDraw : 0;
       g.appendChild(el("polygon", {
         points:`${x + s*1.15},${y} ${x - s*0.85},${y - s*0.85} ${x - s*0.3},${y} ${x - s*0.85},${y + s*0.85}`,
         fill:col, stroke:"#12100c", "stroke-width":.9 * zf, "stroke-linejoin":"miter",
@@ -7350,6 +8115,21 @@ function drawTribeIcons(){
 
 
 /* ---------- v14 军务台 ---------- */
+/* v4.03 R02：税粮账面板（来源关／去向城／已入城／待运／损耗或归属变更） */
+function gateTaxBlockHtml(){
+  const t = gateTaxLedger();
+  const keys = Object.keys(t.by || {});
+  if(!keys.length) return "";
+  const rows = keys.map(k => {
+    const b = t.by[k];
+    return `<div data-gatetax-row="${k}"><span>${k} → ${b.dest || "（待定）"}</span><b>入城 ${fmt(b.recv || 0)}｜待运 ${fmt(b.pend || 0)}｜损耗/易主 ${fmt(b.lost || 0)}</b></div>`;
+  }).join("");
+  return `<div class="sec">关税粮（本局累计）</div>
+      <div class="kv">${rows}
+        <div data-gatetax-sum="1"><span>合计</span><b>入城 ${fmt(t.toCity)}｜待运 ${fmt(t.pend)}｜损耗/易主 ${fmt(t.lost)}</b></div>
+      </div>
+      <div class="note">税粮先查通路送本郡郡治；郡治不通路则送本郡可达的我方城（按道里近的优先）；仍无路就按该关记「待运」，不凭空消失、不跨郡乱送。易主已按老板 15:19 拍板：待运粮随关走归新主，原主只结已入城部分、未入城部分不入账（不计损耗），新主自下一旬另起账，两家不重复入账。</div>`;
+}
 function junSummary(jun){
   const cs = citiesOf(S.fac).filter(c => c.jun === jun);
   if(!cs.length) return null;
@@ -7375,6 +8155,7 @@ function renderWar(){
     const need = winHoldNeed();
     const hold = Number(S.winHold) || 0;
     const doneTag = (S.winDone && WIN_GOALS[S.winDone]) ? WIN_GOALS[S.winDone] : null;
+    const doneKeys = Object.keys(WIN_GOALS).filter(k => WIN_GOALS[k].jun && winAlreadyDone(k));
     const rows = Object.keys(WIN_GOALS).map(k => {
       const it = WIN_GOALS[k];
       const on = S.winGoal === k;
@@ -7384,14 +8165,18 @@ function renderWar(){
         <span style="font-size:11px;color:#c9b070">${it.jun ? `目标 ${it.jun} 郡` : "无阶段目标"}</span>
       </div>`;
     }).join("");
+    const unifyLeft = winUnifyLeft();
+    const unifyTxt = winUnifyLeftText();
     body.innerHTML = `<div class="sec">目标 · 胜利条件（四选一，默认「自由沙盒」＝与 v4.0 全等；当前政令 ${S.cmd}/${S.cmdMax}）</div>
-      <div class="note">占郡口径＝郡治（rank 1 的城）归属，与既有郡易主同一本账。每旬结算后检查：占郡数 ≥ 目标数则「连续保持」+1，否则归零；连续保持满 ${need} 旬即达成，只记一次。达成后只记战报／日志与徽标，<b>对局继续、不置终局</b>。改目标会把连续保持归零重算，已达成标记按「曾达成」保留到本局结束。</div>
-      ${rows}
+      <div class="note">占郡口径＝郡治（rank 1 的城）归属，与既有郡易主同一本账。每旬结算后检查：占郡数 ≥ 目标数则「连续保持」+1，否则归零；连续保持满 ${need} 旬即达成，只记一次。达成后只记战报／日志与徽标，<b>对局继续、不置终局</b>。改目标只把连续保持归零，已达成记录按「曾达成」保留到本局结束；小胜、中胜各存独立标记，同局每类只报一次（切回已达目标不再重复报喜）。<b>一统益州（大胜）＝全城归一才判胜</b>：直接读终局结果（「一统」终局判「胜」当旬记一次），不套五旬计时；仅 12 郡治齐全而仍有残余敌县时只提示「已控十二郡，尚余X」，<b>不判胜</b>。</div>
+      ${unifyTxt ? `<div data-unify-left="1" style="color:#d8c46a">${unifyTxt}——全城归一才判「一统」胜，点此定位剩余县城：${unifyLeft.map(n => `<button class="btn" data-uact="pick" data-arg="${n}" style="padding:2px 8px;font-size:12px;margin:2px 4px">定位 ${n}</button>`).join("")}</div>` : ""}
+      ${rows}
       <div class="sec" style="margin-top:10px">当前进度</div>
       <div style="font-size:13px;line-height:1.9">
         <div>占郡 <b>${have}/12</b>${g.jun ? `（目标 ${g.jun} 郡${have >= g.jun ? " · 已达线" : " · 未达线"}）` : "（本目标无阶段判定）"}</div>
-        <div>连续保持 <b>${hold}/${need}</b> 旬</div>
-        <div>已达成：${doneTag ? `<b style="color:#8fb27a">${doneTag.tag || "一统"}·${doneTag.name}</b>` : "—"}</div>
+        <div>${S.winGoal === "big" ? "一统判定：读终局结果（全城归一），不套五旬计时" : `连续保持 <b>${hold}/${need}</b> 旬`}</div>
+        <div data-goal-done="1">已达成：${doneKeys.length ? doneKeys.map(k => `<b style="color:#8fb27a">${WIN_GOALS[k].tag}·${WIN_GOALS[k].name}</b>`).join(" ／ ") : "—"}</div>
+
       </div>`;
     return;
   }
@@ -7425,19 +8210,30 @@ function renderWar(){
     const fi = S.lastIncome || facIncome(S.fac);
     const avgCorv = Math.round(myCities().reduce((a, c) => a + c.corv, 0) / Math.max(1, myCities().length));
     const bal = S.acc.gold - S.acc.pay - S.acc.recruit;
-    body.innerHTML = `
+    const treasury4Html = `<div class="sec">国库（四项口径）</div>
+      <div class="kv" data-treasury4="1">
+        <div data-treasury-k="in"><span>已入库（府库现银）</span><b>${fmt(S.gold)}</b></div>
+        <div data-treasury-k="pending"><span>未结（本月应结未入账）</span><b style="color:${bal >= 0 ? "#8fb27a" : "#b0614a"}">${bal >= 0 ? "+" : ""}${fmt(bal)}</b></div>
+        <div data-treasury-k="frozen"><span>冻结（募兵预留）</span><b${goldFrozen() ? ' style="color:#c8a25c"' : ""}>${fmt(goldFrozen())}</b></div>
+        <div data-treasury-k="avail"><span>可用金（已入库−冻结）</span><b style="color:${availGold() > 0 ? "#8fb27a" : "#b0614a"}">${fmt(availGold())}</b></div>
+      </div>
+      <div class="note" data-treasury-note="1">已入库＝府库现银（含当旬即时入库的关税）；未结＝本月户调−月饷−募兵支出，三旬月结时并入府库；冻结＝已执行募兵预留、月结只扣一次；可用金＝已入库−冻结，赠礼/兴工/募兵共用。</div>`;
+    body.innerHTML = treasury4Html + `
       <div class="sec">本月账目（三旬一结）</div>
       <div class="kv">
         <div><span>本月户调</span><b>+${fmt(S.acc.gold)}</b></div>
         <div><span>本季集市累计</span><b>+${fmt((S.jishi && S.jishi.acc) || 0)}</b></div>
-        <div><span>上次集市季结</span><b>+${fmt((S.jishi && S.jishi.last) || 0)}</b></div>
+        <div><span>上次集市月结</span><b>+${fmt((S.jishi && S.jishi.last) || 0)}</b></div>
         <div><span>本月月饷</span><b>−${fmt(S.acc.pay)}</b></div>
         <div><span>募兵支出</span><b>−${fmt(S.acc.recruit)}</b></div>
         <div><span>本月结余</span><b style="color:${bal >= 0 ? "#8fb27a" : "#b0614a"}">${bal >= 0 ? "+" : ""}${fmt(bal)}</b></div>
         <div><span>府库现银</span><b>${fmt(S.gold)}</b></div>
+        <div><span>已冻结（募兵）</span><b${goldFrozen() ? ' style="color:#c8a25c"' : ""}>${fmt(goldFrozen())}</b></div>
+        <div><span>可用金</span><b style="color:${availGold() > 0 ? "#8fb27a" : "#b0614a"}">${fmt(availGold())}</b></div>
         <div><span>旬净金（参考）</span><b style="color:${fi.gnet >= 0 ? "#8fb27a" : "#b0614a"}">${fi.gnet >= 0 ? "+" : ""}${fmt(fi.gnet)}</b></div>
         <div><span>平均役率</span><b>${avgCorv} / 100</b></div>
       </div>
+      ${gateTaxBlockHtml()}
       <div class="note">役率高：民心易掉、钱粮减成；役率低：民心渐附、每旬多收约三成。抽丁、重征、兴工都会推高役率。</div>`;
     return;
   }
@@ -7452,13 +8248,17 @@ function renderWar(){
     const rows = list.map(f => {
       const rel = diploRelOf(f);
       const st = diploStatusText(f);
+      const cfN = diploConflictOrders(f).length;
       const stCol = (Number(ds.ally[f]) || 0) > 0 ? "#8fb27a" : (Number(ds.truce[f]) || 0) > 0 ? "#d8c46a" : "#c05a44";
       return `<div data-diplo-row="${f}" style="border:1px solid #3a3528;border-radius:6px;padding:8px 10px;margin:6px 0;background:#201d15">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
           <b style="color:${facColor(f)};font-size:14px;min-width:54px">${facName(f)}</b>
           <span>好感 <b style="color:${tierColor(rel)}">${rel}</b> · <span style="color:${tierColor(rel)}">${diploTierOf(rel)}</span></span>
           <span style="color:${stCol};font-weight:700">${st}</span>
+          ${diploTreatyInfo(f) ? `<span data-diplo-treaty="${f}" style="font-size:11px;color:#c9b070">${diploTreatyInfoText(f)}</span>` : ""}
+          ${cfN ? `<span data-diplo-conflict="${f}" style="font-size:11px;color:#d0a24a">有 ${cfN} 条针对该势力的军令将在签约前撤单退点</span>` : ""}
         </div>
+        ${diploInflightHtml(f)}
         <div class="row" style="margin-top:6px;gap:8px;flex-wrap:wrap">
           ${actBtn("gift", "diploGift", `送礼（${K.diplo.giftGold} 金）`, f)}
           ${actBtn("truce", "diploTruce", `停战（${K.diplo.truceXun} 旬）`, f)}
@@ -7467,7 +8267,8 @@ function renderWar(){
       </div>`;
     }).join("");
     body.innerHTML = `<div class="sec">外交 · 与各势力关系（每项耗 1 政令；当前政令 ${S.cmd}/${S.cmdMax}，府库 ${fmt(S.gold)} 金）</div>
-      <div class="note">送礼 ${K.diplo.giftGold} 金：同一旬同一势力第 1 次 +${K.diplo.giftGain[0]}、第 2 次 +${K.diplo.giftGain[1]}、第 3 次起 +${K.diplo.giftGain[2]}；好感 ≥${K.diplo.truceMinRel} 可停战 ${K.diplo.truceXun} 旬，≥${K.diplo.allyMinRel} 可结盟 ${K.diplo.allyXun} 旬（结盟覆盖停战）。停战/同盟期间双方互不出兵；毁约好感直降 −100 死仇；每占其一城好感 −25。</div>
+      <div class="note">送礼 ${K.diplo.giftGold} 金：同一旬同一势力第 1 次 +${K.diplo.giftGain[0]}、第 2 次 +${K.diplo.giftGain[1]}、第 3 次起 +${K.diplo.giftGain[2]}；好感 ≥${K.diplo.truceMinRel} 可停战 ${K.diplo.truceXun} 旬，≥${K.diplo.allyMinRel} 可结盟 ${K.diplo.allyXun} 旬（结盟覆盖停战）。停战/同盟期间双方互不出兵；毁约好感直降 −100 死仇；每占其一城好感 −25。条约到期口径：全旬结束统一扣时（本旬双方行动都受限，旬末才 −1，到 0 下旬起解禁）；剩 1 旬为最后受限旬，先后手对调（AI 先→玩家后）；<b>签约不撤在途军令、继续原任务</b>，在途夺城/夺关/夺最后一城玩家与 AI 对称同罚（条约作废＋好感 −100）。</div>
+      ${diploLastXun() ? `<div class="note w" data-diplo-swap="1">本旬为条约最后受限旬：先后手对调（AI 先→玩家后），双方均受限最后一次行动；本旬结束统一扣时，下旬恢复交战。</div>` : ""}
       ${rows || '<div class="empty">当前没有可外交的势力。</div>'}`;
     return;
   }
@@ -7616,7 +8417,7 @@ function renderHdr(){
   /* 粮紧的城：存粮不够自家守军吃三旬 */
   const short = mine.filter(c => c.grain < c.troops / 1000 * K.upkeepGrain * 3).length;
   const qm = document.getElementById("queueMeta");
-  if(qm) qm.textContent = `${S.year}·${MONTH[S.month]} 第${S.xun}旬 · ${facName(S.fac)}`;
+  if(qm) qm.textContent = `${S.year}·${MONTH[S.month]}${XUN_LABEL[xunIdxOf()]} · 已过 ${S.xun} 旬 · ${facName(S.fac)}`;
   h.innerHTML = `
     <span>城 <b>${mine.length}</b></span>
     <span>兵 <b>${fmt(tr)}</b></span>
@@ -7800,6 +8601,7 @@ function renderCityBaseHtml(c){
     const cut = !!(_ad && _ad.r >= K.adjCut);
     const sCost = siegeCost(c, cut);  /* 被围城当旬真实粮耗（统一口径） */
     const net = c.besieged ? -sCost : i.net;  /* 被围城田租归零：净流出=真实粮耗 */
+    const gi = cityGrainIntel(c);  /* v4.06 R11：粮情四行（只读测算，不改任何数值） */
     const cap = Math.round(c.pop * K.ratioDie);
     const gcap = guardCap(c);
     /* v30：本城接出的路（按路型与实里排）——出了路网就到不了，玩家得先知道路在哪 */
@@ -7854,6 +8656,10 @@ function renderCityBaseHtml(c){
         ${c.hidden ? `<div><span>隐户</span><b>${fmt(c.hidden)} 口（不计税）</b></div>` : ""}
         ${c.fug > 0 ? `<div><span>逋逃</span><b style="color:#b0614a">剩 ${c.fug} 旬 · 田租八折</b></div>` : ""}
         <div><span>净入粮</span><b style="color:${net < 0 ? "#b0614a" : ""}">${fmt(net)} 石</b></div>
+        <div data-grain-k="net"><span>净耗粮</span><b style="color:${gi.net < 0 ? "#b0614a" : ""}">${gi.net >= 0 ? `净入 ${fmt(gi.net)} 石/旬（不耗粮）` : `净耗 ${fmt(-gi.net)} 石/旬${gi.besieged ? "（围城口径）" : ""}`}</b></div>
+        <div data-grain-k="dry"><span>预计断粮</span><b style="color:${gi.dryXun ? "#b0614a" : ""}">${gi.dryXun ? (c.grain <= 0 ? `已断粮（0 石，每旬 ${fmt(gi.out)} 石耗）` : `${gi.dryXun} 旬后（${xunDateAfter(gi.dryXun)}）`) : "—（净粮不减少，不报断粮日期）"}</b></div>
+        <div data-grain-k="convoy"><span>最近粮队</span><b>${gi.near ? `自 ${gi.near.from} 来 · 粮 ${fmt(gi.near.grain)} 石 · ${Math.max(1, gi.near.xunLeft || 1)} 旬后到` : "无"}</b></div>
+        <div data-grain-k="gap"><span>预计缺粮间隔</span><b style="color:${gi.out > 0 ? "#c8a25c" : ""}">${gi.out > 0 ? `${gi.gapXun} 旬${gi.near ? `（${gi.gapWhy || "已计入最近粮队"}）` : "（无粮队）"}` : "—（净粮不减，无缺粮）"}</b></div>
         <div><span>工事</span><b>${FORT_NAME[c.fort||0]} ×${fortMulOf(c).toFixed(2)}</b></div>
         <div><span>驻将</span><b>${(() => {
           const gs = gensIn(c);
@@ -7963,8 +8769,9 @@ function renderCityBaseHtml(c){
       <div class="row" data-grp="civ">
         <button class="btn" data-act="tax" data-tip="重征：当旬把田租市税翻倍收一遍，金进得多，但民心会掉、治安跟着回落。不花政令。连着点会把人逼反（治安低于 25 即民变）。">重征</button>
         <button class="btn" data-act="relief" data-tip="赈济：开仓放粮换民心，民心抬一截、治安自己往回靠。花粮不花金、不花政令。粮紧的时候要先算城粮够不够撑到收成。">赈济</button>
-        <button class="btn" data-act="queueOrder" data-order="fort" data-city="${c.n}">修城</button>
-        <button class="btn" data-act="queueOrder" data-order="granary" data-city="${c.n}">${(c.granary||0)>=3?"仓满":"建仓 "+(c.granary||0)+"→"+((c.granary||0)+1)}</button>
+        <button class="btn" data-act="queueOrder" data-order="fort" data-city="${c.n}" title="修城（含难度最终报价）需 ${(c.fort||0)>=3?"已满级":fmt(orderFinalGold(K.fortCost[c.fort||0]))+" 金"}">修城</button>
+        <button class="btn" data-act="queueOrder" data-order="granary" data-city="${c.n}" title="建仓（含难度最终报价）需 ${(c.granary||0)>=3?"已满级":fmt(orderFinalGold(K.granaryCost[c.granary||0].gold))+" 金、"+(K.granaryCost[c.granary||0].grain)+" 石"}">${(c.granary||0)>=3?"仓满":"建仓 "+(c.granary||0)+"→"+((c.granary||0)+1)}</button>
+        <span class="hint" data-price-hint="1" style="align-self:center">报价含难度乘子：可用 ${fmt(availGold())} 金${goldFrozen()?"（已冻结 "+fmt(goldFrozen())+"）":""}</span>
       </div>
       <div class="sec">军务</div>
       <div class="hintline" data-hint="junwu"><b>募兵</b> 花金买兵、按兵民比越抽越贵 · <b>抽丁</b> 便宜但掉民心、只耗徭役粮 · <b>裁军</b> 遣散本城两成守军 · <b>练兵</b>／<b>建营</b> 抬精锐与练兵上限</div>
@@ -7978,8 +8785,8 @@ function renderCityBaseHtml(c){
         <button class="btn" data-act="openRecruit" data-tip="募兵：花金买兵，按本势力兵民比分档计价——兵越多越贵，过线就是重金募死士。吃粮、推高役率。开弹窗选兵数，看得到每千多少钱。">募兵</button>
         <button class="btn" data-act="conscriptJun" data-jun="${c.jun}" title="按郡抽丁：义务兵役，只耗徭役粮；掉民心、增隐户，民心过低会逃丁挂逋逃" data-tip="抽丁·全郡：按郡义务征兵，一郡一令（${COST.conscript} 政令）。便宜，只耗徭役粮，但掉民心、增隐户；民心过低会有人逃丁、挂逋逃（田租八折、不得再募/抽丁）。">抽丁·全郡</button>
         <button class="btn" data-act="disbandCity" data-city="${c.n}" title="遣散本城两成守军：不花金，掉 3 点民心。金库撑不住军饷时这是唯一的自救">裁军</button>
-        <button class="btn" data-act="queueOrder" data-order="train" data-city="${c.n}" title="练兵：把本城守军往上练半档，每千兵 35 石 + 15 金。上限由兵营等级决定，百战只能靠打仗">练兵·${vetName(c.vet)}</button>
-        <button class="btn" data-act="queueOrder" data-order="barracks" data-city="${c.n}" title="建兵营：2 级才能练到老兵，3 级（校场）每次练得更多">${(c.barr||0)>=K.barr.max?"营满":"建营 "+(c.barr||0)+"→"+((c.barr||0)+1)}</button>
+        <button class="btn" data-act="queueOrder" data-order="train" data-city="${c.n}" title="练兵：把本城守军往上练半档，每千兵 35 石 + ${fmt(trainGoldPer1000Of())} 金（含难度乘子）；本城现需 ${fmt(trainGrainOf(c))} 石 + ${fmt(trainGoldOf(c))} 金。上限由兵营等级决定，百战只能靠打仗">练兵·${vetName(c.vet)}</button>
+        <button class="btn" data-act="queueOrder" data-order="barracks" data-city="${c.n}" title="建兵营：2 级才能练到老兵，3 级（校场）每次练得更多${(c.barr||0)>=K.barr.max?"":"；需 "+fmt(barracksGoldOf(c.barr||0))+" 金 + "+barracksGrainOf(c.barr||0)+" 石"}（金价含难度乘子，粮价不动）">${(c.barr||0)>=K.barr.max?"营满":"建营 "+(c.barr||0)+"→"+((c.barr||0)+1)}</button>
       </div>
       ` : `<div class="note">敌城。可选自己一处据点为出兵地，点「出征」。</div>
         <div class="sec">从这里出兵</div>
@@ -8213,12 +9020,12 @@ function renderCityJishiTab(c){
     if(lv >= K.jishiMax) buildHtml = `<div class="note">集市已满级（${K.jishiMax}/${K.jishiMax}），无需再建。</div>`;
     else buildHtml = `<div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
       <button class="btn gold" data-act="queueOrder" data-order="jishi" data-city="${c.n}" ${c.besieged ? "disabled" : ""}>${lv === 0 ? "建集市" : "升集市"} ${lv}→${lv + 1} 级</button>
-      <span class="note">需 ${fmt(cost.gold)} 金＋${fmt(cost.grain)} 石 · ${COST.jishi} 政令 · 一旬建成${c.besieged ? " · 被围不得兴工" : ""}</span>
+      <span class="note">需 ${fmt(orderFinalGold(cost.gold))} 金＋${fmt(cost.grain)} 石 · ${COST.jishi} 政令 · 一旬建成（可用 ${fmt(availGold())} 金）${c.besieged ? " · 被围不得兴工" : ""}</span>
     </div>`;
   }
   const sgn = v => (v >= 0 ? "+" : "−") + fmt(Math.abs(v));
   return `
-    <div class="sec">集市 · 等级与季结</div>
+    <div class="sec">集市 · 等级与月结</div>
     ${!mineOwn ? '<div class="note">此城不在我方手中：只读展示本城所属势力的集市与商路实况，不能经营。</div>' : ""}
     <div class="kv">
       <div><span>当前等级</span><b data-jishi-lv="1">${lv} / ${K.jishiMax} 级</b></div>
@@ -8226,14 +9033,14 @@ function renderCityJishiTab(c){
       <div><span>可控商路</span><b>${M} / ${N} 条（${pct}%）</b></div>
       <div><span>本城每旬集市金</span><b data-jishi-xun="1">${sgn(eff)} 金/旬</b></div>
       <div><span>本城本季已累计</span><b data-jishi-acc="1">${sgn(cAcc)} 金</b></div>
-      <div><span>本城上次季结</span><b data-jishi-last="1">${sgn(cLast)} 金</b></div>
+      <div><span>本城上次月结</span><b data-jishi-last="1">${sgn(cLast)} 金</b></div>
     </div>
     <div class="note">本旬状态：${stateTxt}。公式＝等级基础产金 × 可控商路比例（M/N＝${M}/${N}）× 状态折减；被围逐旬按当时 besieged 状态 ×${K.jishiBesiegeMul}，民变为 0。</div>
     <div class="chips">${chips}</div>
     <div class="note">可控＝对端城存在且归属本城所属势力（owner === 本城 owner）；通向敌/他势力或无主城不计入可控。${N ? "" : "本城无对外商路，可控比例为 0。"}</div>
     <div class="sec">建设与季结</div>
     ${buildHtml}
-    <div class="note">季结：每 3 旬把三旬累加的集市金作为<b>额外一笔</b>加进府库，不替换现有户调（settleMonth 公式未动）。我方集市 S 账：本季已累计 <b data-jishi-sacc="1">${sgn(sAcc)}</b> 金｜上次季结 <b data-jishi-slast="1">${sgn(sLast)}</b> 金。</div>
+    <div class="note">月结：每三旬（即一月）把三旬累加的集市金作为<b>额外一笔</b>加进府库，不替换现有户调（settleMonth 公式未动，周期仍是三旬、不是九旬）。我方集市 S 账：本季已累计 <b data-jishi-sacc="1">${sgn(sAcc)}</b> 金｜上次季结 <b data-jishi-slast="1">${sgn(sLast)}</b> 金。</div>
     <div class="sec">户调/商税（旧口径，另算，不被集市替换）</div>
     <div class="kv">
       <div><span>户调/商税（毛）</span><b>${sgn(inc.gold)} 金/旬</b></div>
@@ -8256,7 +9063,7 @@ function renderCityJiuguanBlock(c){
   } else {
     buildHtml = `<div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
       <button class="btn gold" data-uact="queueJiuguan" data-arg="${c.n}" ${c.besieged ? "disabled" : ""}>${lv === 0 ? "建酒馆" : "升酒馆"} ${lv}→${lv + 1} 级</button>
-      <span class="note">需 ${fmt(cost.gold)} 金＋${fmt(cost.grain)} 石 · ${COST.jiuguan} 政令 · 一旬建成${c.besieged ? " · 被围不得兴工" : ""}</span>
+      <span class="note">需 ${fmt(orderFinalGold(cost.gold))} 金＋${fmt(cost.grain)} 石 · ${COST.jiuguan} 政令 · 一旬建成（可用 ${fmt(availGold())} 金）${c.besieged ? " · 被围不得兴工" : ""}</span>
     </div>`;
   }
   const ruleTxt = lv === 0
@@ -8307,7 +9114,7 @@ function renderCitySishuBlock(c){
   } else {
     buildHtml = `<div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
       <button class="btn gold" data-uact="queueSishu" data-arg="${c.n}" ${c.besieged ? "disabled" : ""}>${lv === 0 ? "建私塾" : "升私塾"} ${lv}→${lv + 1} 级</button>
-      <span class="note">需 ${fmt(cost.gold)} 金＋${fmt(cost.grain)} 石 · ${COST.sishu} 政令 · 一旬建成${c.besieged ? " · 被围不得兴工" : ""}</span>
+      <span class="note">需 ${fmt(orderFinalGold(cost.gold))} 金＋${fmt(cost.grain)} 石 · ${COST.sishu} 政令 · 一旬建成（可用 ${fmt(availGold())} 金）${c.besieged ? " · 被围不得兴工" : ""}</span>
     </div>`;
   }
   const gridStyle = "display:grid;grid-template-columns:52px 54px 1fr 1fr;gap:2px 6px;font-size:11px;min-width:280px";
@@ -8491,6 +9298,7 @@ const UI_ACTIONS = Object.freeze({
   diploGift: (el, e) => { diploGift(el.getAttribute("data-arg")); },
   diploTruce: (el, e) => { diploTruce(el.getAttribute("data-arg")); },
   diploAlly: (el, e) => { diploAlly(el.getAttribute("data-arg")); },
+  diploSignGo: (el, e) => { diploSignApply(el.getAttribute("data-arg"), el.getAttribute("data-arg2")); closeDlg(); render(); },
   zoomMap: (el, e) => { zoomMap(Number(el.getAttribute("data-arg"))); },
   toggleSoftPeak: (el, e) => { setViewMode("softPeak"); },
   toggle25d: (el, e) => { setViewMode("mt25d"); },
@@ -8504,7 +9312,10 @@ const UI_ACTIONS = Object.freeze({
   commitMarchQueue: (el, e) => { commitMarchQueue(); },
   clearMarchQueue: (el, e) => { clearMarchQueue(); },
   resetKeymap: (el, e) => { resetKeymap(); },
-  clearKeymap: (el, e) => { clearKeymap(); }
+  clearKeymap: (el, e) => { clearKeymap(); },
+  saveGame: (el, e) => { doSaveGame(); },
+  loadGame: (el, e) => { saveConfirmAction("loadGame", () => doLoadGame()); },
+  delSave: (el, e) => { saveConfirmAction("delSave", () => doDelSave()); }
 });
 
 const onUiActionDelegateClick = (e) => {
@@ -8592,7 +9403,7 @@ function renderPanelArmy(p, a){
       p.innerHTML = `
         <div class="sec">军队</div>
         <div class="big">${a.from} → ${a.to}</div>
-        <div class="sub">属 <span style="color:${facColor(a.owner)}">${facName(a.owner)}</span> · ${st}${a.kind === "grain" ? " · 运粮" : ""}</div>
+        <div class="sub">属 <span style="color:${facColor(a.owner)}">${facName(a.owner)}</span> · ${st}${a.kind === "grain" ? " · 运粮" : ""}${a.hops && a.hops.length ? ` · 转运中（余 ${a.hops.length} 段，终点 ${a.final}）` : ""}</div>
         <div class="kv">
           <div><span>兵力</span><b>${fmt(a.troops)}</b></div>
           ${a.state==="siege" && cityOf(a.to) ? (()=>{const cc=cityOf(a.to);const al=siegeAlloc(cc);const af=a.face||"E";const o=al.faces[af];return `<div><span>本面展开</span><b>${fmt(o?o.expTroops:0)}<span style="color:#8a93a3">（排队 ${fmt(o?o.reserveTroops:0)}）</span></b></div>`;})() : ""}
@@ -8651,6 +9462,7 @@ function renderPanelGate(p, g){
           <div><span>强攻门槛</span><b>×${K.gateNeed}</b></div>
           <div><span>破关折损</span><b>${Math.round(K.gateSpoil * 100)}%</b></div>
           <div><span>过路税</span><b>${g.owner === S.fac ? `+${K.gateTaxGold}金/+${fmt(K.gateTaxGrain)}石` : "敌方收取"}</b></div>
+          <div><span>本关税粮</span><b>${(gateTaxLedger().by[g.n] ? `入城 ${fmt(gateTaxLedger().by[g.n].recv||0)}／待运 ${fmt(gateTaxLedger().by[g.n].pend||0)}／损耗 ${fmt(gateTaxLedger().by[g.n].lost||0)}` : "尚无")}</b></div>
         </div>
         <div class="note" style="color:${g.owner && g.owner !== S.fac && g.troops > 0 ? "#cf7a5f" : "#9dbf8a"}">${g.owner && g.owner !== S.fac && g.troops > 0 ? "⚠ 此关断我通行：这条路整个走不了，得先破关或绕别的道。" : (g.owner === S.fac ? "√ 自家把关，这条路我通、过路税归我。" : "空关放行，谁都能过。")}</div>
         <div class="note">守方系数 ×${K.gateMul} 是攻关时的战力倍率（普通县城 ×1.0，隘口县 ×${K.passMul}）；守军残部留在关里，破关即刻归我。强攻是一次性判定，不用围旬，但兵力不够会赔进去。</div>
@@ -11097,8 +11909,16 @@ if(!window.__NOUI){
         <span class="sfxlbl" id="sfxVolLab"></span></div>
       <div class="note" style="font-size:12px">按钮轻响 · 选中城池 · 出兵鼓声 · 战斗命中，四种音全部实时合成，不加载任何音频文件。</div>
       <div class="big" style="margin-top:12px">难度</div>
-      <div class="note" style="font-size:12px">四档单选，默认「一般」＝现网数值全等；选了立即生效、只影响之后结算，不写存档。乘子照设定总纲 15.2：玩家收入、玩家募兵与建造消耗、AI 收入、灾害与流寇频率、民心恢复、政令获取；AI 侵略性与边境猜忌两项本版未落（原因见版本记录）。</div>
+      <div class="note" style="font-size:12px">四档单选，默认「一般」＝现网数值全等；选了立即生效、只影响之后结算。v4.08 起难度存入存档、随读档恢复（v4.02～v4.07 曾定「不写存档」，本批按小白清单 R11 附条改口径）。乘子照设定总纲 15.2：玩家收入、玩家募兵与建造消耗、AI 收入、灾害与流寇频率、民心恢复、政令获取；AI 侵略性与边境猜忌两项本版未落（原因见版本记录）。</div>
       <div id="diffPick" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+      <div class="big" style="margin-top:12px">存档</div>
+      <div class="note" style="font-size:12px">手动单槽存档，存在本机浏览器 localStorage 键 <b>hssg_save_v1</b>。存档＝当前局面全量（城池/军队/在途军令/政令/金粮账目/事件与流寇/蛮族/外交与条约/难度/胜利目标与全部胜利记录/募兵冻结）＋在野武将状态＋军队序号＋随机状态；不含快捷键/音量/字号等界面偏好。不自动存档：刷新页面照旧重新开局，由玩家自己点「读档」。读档与删除存档须连点两次确认。</div>
+      <div class="note" id="saveSummary" data-save-summary="1" style="font-size:12px;color:#e6c983">暂无存档</div>
+      <div class="sfxrow" style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn" data-uact="saveGame" id="btnSaveDo" style="padding:2px 10px;font-size:12px">存档</button>
+        <button class="btn" data-uact="loadGame" id="btnSaveLoad" style="padding:2px 10px;font-size:12px">读档</button>
+        <button class="btn" data-uact="delSave" id="btnSaveDel" style="padding:2px 10px;font-size:12px">删除存档</button>
+      </div>
       <div class="big" style="margin-top:12px">快捷键</div>
       <div class="note" style="font-size:12px">全量快捷键表（共 ${KEYMAP_ORDER.length} 项）：点键帽后按新键；占用会标红且不保存；输入框内不触发。存 localStorage <b>hssg_keymap_v1</b>。</div>
       <div class="km-head-actions">
@@ -11108,7 +11928,7 @@ if(!window.__NOUI){
       <div id="keymapList"></div>
       <div class="note" style="font-size:12px">Ctrl／Alt／Tab／Esc／Enter／F1–F12／方向键／空格等浏览器保留键不能绑；同一个键不能同时绑两个功能。</div>
       <div class="row"><button class="btn" data-uact="closeDlg">知道了</button></div>`;
-    syncLayerChk(); renderDiffPick();
+    syncLayerChk(); renderDiffPick(); renderSaveBox();
     renderKeymapEditor();
     /* v39.22 R07 侧：3D 地形回填。取不到接口就整段跳过，滑杆留在原位、读数照算 */
     const _k3 = (typeof window.__getKnobs === "function") ? window.__getKnobs() : null;
@@ -11166,6 +11986,7 @@ if(!window.__NOUI){
     get S(){ return S; },
     get sel(){ return sel; },
     K, settle, render, initGame, queueOrder, orderText,
+    saveGame: doSaveGame, loadGame: doLoadGame, delSave: doDelSave, saveInfo: readSaveInfo,
     state(){
       return {
         xun: S.xun, year: S.year, month: S.month, fac: S.fac, over: S.over,
